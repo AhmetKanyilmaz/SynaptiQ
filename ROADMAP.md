@@ -362,8 +362,39 @@ work on Windows. The native engine still requires its own installer check.
   output limits, context and threads, and show loading and generation states.
 - [x] Use instance-owned workers and caches, model-load admission, idle
   eviction, cancellation and UTF-8 streaming. Document runtime and model licenses.
+- [x] Reproduce the Windows native delay with the existing Qwen3 GGUF.
+  Route standalone native greetings directly, distinguish inference stages,
+  report silent output failures, and verify streaming, cancellation and PDF
+  citations in an offline debug desktop run. The portable CPU prompt
+  evaluation remains slow. Measured results are in TESTING.md.
 - [ ] Confirm a real Qwen3 GGUF run and clean-machine installation of the
   integrated native build across the supported distribution targets.
+
+#### 11.1.1 — CPU inference performance
+
+- [x] Verify the Windows native compiler profile, CPU SIMD capabilities,
+  prompt batching, and logits selection. Add offline benchmarks for the
+  provider and its pinned llama.cpp backend.
+- [x] Expose SDK controls for separate prompt and generation thread counts
+  and for logical and physical batch sizes.
+- [x] Compare the existing Qwen3 model in portable debug and release,
+  host-specialized AVX2 release, and direct llama.cpp runs. Record thread,
+  batching, cancellation and repacking trade-offs in TESTING.md.
+
+#### 11.1.2 — Adaptive Windows CPU runtime
+
+- [x] Implement an OS-aware AVX2 worker with a portable fallback and manual
+  override. Statically link GGML to keep the installer on audited runtimes.
+- [x] Stage the CPU worker in the single NSIS workflow and extend the payload
+  audit to verify its bytes, PE architecture and runtime dependency table.
+- [x] Measure automatic AVX2, manual portable and missing-worker fallback
+  using the existing Qwen3 GGUF. Exercise streaming, cancellation and the
+  extracted NSIS fixture's worker. Reject missing and substituted workers.
+- [ ] Run the normal Windows installer workflow and verify a clean install
+  on AVX2 and older Windows hardware.
+- [ ] Evaluate adaptive weight repacking using available RAM and the selected
+  performance profile. Measure model admission, load time, peak working set,
+  latency and throughput before choosing when to enable it.
 
 ### 11.2 — Explicit local model management
 

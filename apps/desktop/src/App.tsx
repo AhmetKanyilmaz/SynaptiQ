@@ -47,6 +47,7 @@ import type {
   PerformanceProfile,
   ProviderStatus,
   SettingsResponse,
+  NativeChatStage,
   SystemOverview,
   Workspace,
 } from "./types";
@@ -62,7 +63,7 @@ type ConversationTurn = {
   status: ConversationMessage["status"];
   error: string | null;
   generationId: string;
-  nativeStage?: "nativeLoading" | "nativeGenerating";
+  nativeStage?: NativeChatStage;
 };
 
 type Conversation = {
@@ -79,6 +80,7 @@ const initialSettings: AppSettings = {
   endpoint: "http://127.0.0.1:11434",
   nativeModelPath: null,
   nativeThreads: null,
+  nativePortableCpu: false,
   nativeThinking: false,
   nativeContextWindow: 4096,
   embeddingModel: "multilingual-e5-small",
@@ -911,7 +913,7 @@ export default function App() {
           assistantMessageId: turnId,
           editMessageId: editMessageId ?? null,
           question: value,
-          confirmRemote: !endpointIsRemote(settings.endpoint) || remoteConfirmed,
+          confirmRemote: !isRemoteSettings(settings) || remoteConfirmed,
           model: activeModel,
           provider: settings.provider,
         },
@@ -931,6 +933,9 @@ export default function App() {
   function handleChatEvent(event: ChatEvent, chatId: string, turnId: string) {
     switch (event.kind) {
       case "nativeLoading":
+      case "nativePreparing":
+      case "nativeEvaluating":
+      case "nativeThinkingStage":
       case "nativeGenerating": {
         const nativeStage = event.kind;
         updateTurn(chatId, turnId, (turn) => ({ ...turn, nativeStage }));
@@ -1409,7 +1414,9 @@ export default function App() {
                 </form>
                 <p className="composer-disclaimer">
                   <ShieldCheck size={12} aria-hidden="true" />
-                  {settings.offlineMode ? t("offline") : t("remoteMode")}
+                  {t(isRemoteSettings(settings)
+                    ? (settings.offlineMode ? "offline" : "remoteMode")
+                    : "localProviderSelected")}
                 </p>
               </div>
             </section>
@@ -1527,6 +1534,7 @@ function settingsFromResponse(response: SettingsResponse): AppSettings {
     endpoint: response.endpoint,
     nativeModelPath: response.nativeModelPath,
     nativeThreads: response.nativeThreads,
+    nativePortableCpu: response.nativePortableCpu ?? false,
     nativeThinking: response.nativeThinking,
     nativeContextWindow: response.nativeContextWindow,
     embeddingModel: response.embeddingModel,

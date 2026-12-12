@@ -181,7 +181,7 @@ extract_nsis() {
 verify_windows_payload() {
     local installer="$1" install_root="$2"
     local staged_dir="apps/desktop/src-tauri/msvc-runtime"
-    local exe bin pe imports dependency dll staged weights
+    local exe worker worker_name bin pe imports dependency dll staged weights unexpected
     local -a binaries=()
 
     if ! extract_nsis "$installer" "$install_root"; then
@@ -209,7 +209,20 @@ verify_windows_payload() {
         fail "The bundled native inference license notices are missing or modified."
     fi
 
-    binaries=("$exe")
+    worker_name="rust-rag-cpu-avx2.exe"
+    worker="$install_root/$worker_name"
+    if ! cmp -s "apps/desktop/src-tauri/native-cpu/$worker_name" "$worker"; then
+        fail "The packaged CPU worker is missing or differs from the staged executable."
+    fi
+    unexpected="$(find apps/desktop/src-tauri/native-cpu -maxdepth 1 -type f -iname '*.exe' ! -name "$worker_name" -print 2>/dev/null || true)"
+    if [ -n "$unexpected" ]; then
+        fail "Unexpected staged CPU executable:"$'\n'"$unexpected"
+    fi
+    unexpected="$(find "$install_root" -type f \( -iname 'llama*.dll' -o -iname 'ggml*.dll' -o -iname 'libllama*.dll' -o -iname 'libggml*.dll' -o -iname 'onnxruntime.dll' \) -print)"
+    if [ -n "$unexpected" ]; then
+        fail "Unexpected native DLL payload:"$'\n'"$unexpected"
+    fi
+    binaries=("$exe" "$worker")
     for staged in "$staged_dir"/*.dll; do
         if [ ! -f "$staged" ]; then
             fail "No staged Microsoft redistributable DLLs were found in $staged_dir."
@@ -229,11 +242,11 @@ verify_windows_payload() {
             continue
         fi
         imports="$(awk '/DLL Name:/ {print tolower($3)}' <<<"$pe" | sort -u)"
-        if [ "$bin" = "$exe" ]; then
+        if [ "$bin" = "$exe" ] || [ "$bin" = "$worker" ]; then
             if [ -z "$imports" ]; then
-                fail "Could not read the import table of ${exe##*/}."
+                fail "Could not read the import table of ${bin##*/}."
             fi
-            info "Imports of packaged ${exe##*/}: $(tr '\n' ' ' <<<"$imports")"
+            info "Imports of packaged ${bin##*/}: $(tr '\n' ' ' <<<"$imports")"
         fi
         while IFS= read -r dependency; do
             case "$dependency" in
@@ -246,6 +259,14 @@ verify_windows_payload() {
                 msvcp*.dll | vcruntime*.dll | concrt*.dll | vccorlib*.dll | mfc*.dll | atl[0-9]*.dll | vcomp*.dll)
                     if [ ! -f "$staged_dir/$dependency" ] || [ ! -f "$install_root/$dependency" ]; then
                         fail "${bin##*/} imports $dependency, which must be staged and packaged beside the executable."
+                    fi
+                    ;;
+                api-ms-win-*.dll | ext-ms-win-*.dll | advapi32.dll | bcrypt.dll | bcryptprimitives.dll | dbghelp.dll | kernel32.dll | kernelbase.dll | ntdll.dll | psapi.dll | userenv.dll)
+                    ;;
+                '') ;;
+                *)
+                    if [ "$bin" = "$worker" ]; then
+                        fail "The CPU-only worker imports unapproved dependency $dependency."
                     fi
                     ;;
             esac

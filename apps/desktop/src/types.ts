@@ -16,6 +16,7 @@ export type AppSettings = {
   endpoint: string;
   nativeModelPath: string | null;
   nativeThreads: number | null;
+  nativePortableCpu?: boolean;
   nativeThinking: boolean;
   nativeContextWindow: number;
   embeddingModel: string;
@@ -279,8 +280,10 @@ export type ChatRequest = {
   provider?: ProviderId;
 };
 
+export type NativeChatStage = "nativeLoading" | "nativePreparing" | "nativeEvaluating" | "nativeThinkingStage" | "nativeGenerating";
+
 export type ChatEvent =
-  | { generationId: string; kind: "nativeLoading" | "nativeGenerating" }
+  | { generationId: string; kind: NativeChatStage }
   | { generationId: string; kind: "text"; text: string }
   | { generationId: string; kind: "completed"; answer: RagAnswer }
   | { generationId: string; kind: "stopped" }

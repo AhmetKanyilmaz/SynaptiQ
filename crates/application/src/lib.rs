@@ -177,14 +177,54 @@ pub async fn answer_stream(
         user_prompt: context,
         settings: options.generation.clone(),
     };
-    let generation = llm_provider
-        .generate_stream(request, cancellation.clone())
-        .await?;
     let source_map: HashMap<_, _> = sources
         .into_iter()
         .map(|source| (source.source_id.clone(), citation_from_source(source)))
         .collect();
+    generate_answer(llm_provider, request, source_map, cancellation).await
+}
 
+/// Allow exact conversational greetings without consulting the document index.
+pub fn is_greeting(question: &str) -> bool {
+    matches!(
+        question
+            .trim()
+            .trim_end_matches(['!', '.', '?'])
+            .trim_end()
+            .to_lowercase()
+            .as_str(),
+        "merhaba" | "selam" | "günaydın" | "iyi akşamlar" | "hello" | "hi" | "hey"
+    )
+}
+
+pub async fn greeting_stream(
+    llm_provider: &dyn LlmProvider,
+    question: &str,
+    settings: &GenerationSettings,
+    cancellation: CancellationToken,
+) -> Result<AnswerStream, RagError> {
+    if !is_greeting(question) {
+        return Err(RagError::InvalidInput(
+            "direct greeting requires a standalone greeting",
+        ));
+    }
+    let request = GenerationRequest {
+        system_prompt: String::new(),
+        user_prompt: question.trim().to_owned(),
+        settings: settings.clone(),
+    };
+    generate_answer(llm_provider, request, HashMap::new(), cancellation).await
+}
+
+async fn generate_answer(
+    llm_provider: &dyn LlmProvider,
+    request: GenerationRequest,
+    source_map: HashMap<String, Citation>,
+    cancellation: CancellationToken,
+) -> Result<AnswerStream, RagError> {
+    let generation = llm_provider
+        .generate_stream(request, cancellation.clone())
+        .await?;
     Ok(Box::pin(async_stream::try_stream! {
         let mut sanitizer = CitationSanitizer::new(&source_map);
         let mut visible_answer = String::new();
@@ -576,6 +616,13 @@ fn parse_source_id(marker: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_greeting_does_not_match_a_document_question() {
+        assert!(super::is_greeting(" Merhaba! "));
+        assert!(!super::is_greeting("Merhaba, PDF ne diyor?"));
+        assert!(!super::is_greeting("What is the access code?"));
+    }
+
     use super::*;
 
     #[test]

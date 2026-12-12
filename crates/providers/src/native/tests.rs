@@ -2,6 +2,21 @@ use super::*;
 use futures_util::StreamExt;
 
 #[test]
+fn optimized_worker_requires_every_feature_and_can_be_disabled() {
+    use super::cpu::{INSTRUCTIONS, select_optimized};
+
+    let all = [true; INSTRUCTIONS.len()];
+    assert!(select_optimized(all, false, true));
+    assert!(!select_optimized(all, true, true));
+    assert!(!select_optimized(all, false, false));
+    for index in 0..all.len() {
+        let mut missing = all;
+        missing[index] = false;
+        assert!(!select_optimized(missing, false, true));
+    }
+}
+
+#[test]
 fn model_configuration_rejects_network_and_invalid_parameters() {
     for path in [
         "https://example.invalid/model.gguf",
@@ -13,11 +28,16 @@ fn model_configuration_rejects_network_and_invalid_parameters() {
     }
     let path = std::env::temp_dir().join("model.gguf");
     assert!(
-        NativeModelConfig::new(path)
+        NativeModelConfig::new(&path)
             .unwrap()
             .with_threads(0)
             .is_err()
     );
+    let config = NativeModelConfig::new(path).unwrap();
+    assert!(config.clone().with_batch_threads(0).is_err());
+    assert!(config.clone().with_prompt_batches(32, 0).is_err());
+    assert!(config.clone().with_prompt_batches(32, 64).is_err());
+    assert!(config.with_prompt_batches(128, 32).is_ok());
 }
 
 #[test]
@@ -52,7 +72,7 @@ async fn worker_streams_and_cancels() {
         fn load(&self, _: &Path, _: &CancellationToken) -> Result<(), LlmError> {
             Ok(())
         }
-        fn generate(&self, _: &(), work: &Work) -> Result<(), LlmError> {
+        fn generate(&self, _: &(), work: &Work, _: &mut NativeMetrics) -> Result<(), LlmError> {
             work.write("Türkçe".to_owned())?;
             while !work.cancel.is_cancelled() && !work.output.is_closed() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -76,6 +96,43 @@ async fn worker_streams_and_cancels() {
 }
 
 #[tokio::test]
+async fn worker_with_no_visible_output_times_out() {
+    struct Silent;
+    impl EngineBackend for Silent {
+        type Model = ();
+        fn load(&self, _: &Path, _: &CancellationToken) -> Result<(), LlmError> {
+            Ok(())
+        }
+        fn generate(&self, _: &(), work: &Work, _: &mut NativeMetrics) -> Result<(), LlmError> {
+            work.progress()?;
+            while !work.cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(LlmError::Cancelled)
+        }
+    }
+    let engine =
+        NativeEngine::spawn(Silent, Duration::from_secs(1), NativeLoadGate::default()).unwrap();
+    let file = TestFile::new(b"GGUF\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    let config = NativeModelConfig::new(&file.0)
+        .unwrap()
+        .with_output_timeout(Duration::from_millis(30))
+        .unwrap();
+    let provider = engine.provider(config);
+    let cancellation = CancellationToken::new();
+    let mut stream = provider
+        .generate_stream(request(), cancellation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.next().await.unwrap(),
+        Err(LlmError::NativeOutputTimeout)
+    );
+    assert!(!cancellation.is_cancelled());
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn model_cache_reuses_evicts_and_is_isolated() {
     struct Fake(mpsc::Sender<()>);
     struct Model(mpsc::Sender<()>);
@@ -90,7 +147,7 @@ async fn model_cache_reuses_evicts_and_is_isolated() {
             self.0.send(()).unwrap();
             Ok(Model(self.0.clone()))
         }
-        fn generate(&self, _: &Model, work: &Work) -> Result<(), LlmError> {
+        fn generate(&self, _: &Model, work: &Work, _: &mut NativeMetrics) -> Result<(), LlmError> {
             work.write("answer".to_owned())
         }
     }
@@ -182,17 +239,109 @@ async fn malformed_gguf_reaches_native_loader_and_returns_an_error() {
 #[ignore = "requires a local GGUF, supplied explicitly through RUST_RAG_TEST_GGUF"]
 async fn local_gguf_smoke() {
     let path = std::env::var_os("RUST_RAG_TEST_GGUF").expect("set an absolute local GGUF path");
-    let engine = NativeEngine::new(Duration::from_secs(2)).unwrap();
-    let provider = engine.provider(NativeModelConfig::new(PathBuf::from(path)).unwrap());
+    let engine = NativeEngine::new(Duration::from_secs(30)).unwrap();
+    let (measurements, diagnostics) = mpsc::channel();
+    let provider = engine
+        .provider(NativeModelConfig::new(PathBuf::from(path)).unwrap())
+        .with_status(|stage| eprintln!("{stage:?}"))
+        .with_diagnostics(move |metrics| {
+            eprintln!("{}", serde_json::to_string(&metrics).unwrap());
+            let _ = measurements.send(metrics);
+        });
+    let mut greeting = request();
+    greeting.system_prompt.clear();
+    greeting.user_prompt = "Merhaba".into();
+    greeting.settings.context_window = 4096;
+    greeting.settings.temperature = 0.2;
     let mut stream = provider
-        .generate_stream(request(), CancellationToken::new())
+        .generate_stream(greeting.clone(), CancellationToken::new())
         .await
         .unwrap();
     let mut text = String::new();
+    let mut chunks = 0;
     while let Some(piece) = stream.next().await {
-        text.push_str(&piece.unwrap());
+        let piece = piece.unwrap();
+        eprint!("{piece}");
+        text.push_str(&piece);
+        chunks += 1;
     }
-    assert!(!text.trim().is_empty());
+    eprintln!();
+    assert!(chunks > 1, "expected incremental output");
+    assert!(!text.contains('\u{fffd}'));
+    assert!(
+        ["merhaba", "selam", "nasıl"]
+            .iter()
+            .any(|word| text.to_lowercase().contains(word)),
+        "{text:?}"
+    );
+    let metrics = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(metrics.generated_tokens <= greeting.settings.max_output_tokens);
+    assert!(metrics.first_visible_token_ms.is_some());
+
+    greeting.settings.max_output_tokens = 2;
+    let mut limited = provider
+        .generate_stream(greeting.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    while let Some(piece) = limited.next().await {
+        piece.unwrap();
+    }
+    let metrics = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(metrics.generated_tokens, 2);
+    assert_eq!(metrics.stop_reason, Some("token_limit"));
+    assert!(
+        metrics.model_load_ms.is_none(),
+        "should reuse the loaded model"
+    );
+
+    greeting.settings.max_output_tokens = 64;
+    let stop = CancellationToken::new();
+    let mut cancelled = provider
+        .generate_stream(greeting, stop.clone())
+        .await
+        .unwrap();
+    assert!(!cancelled.next().await.unwrap().unwrap().is_empty());
+    stop.cancel();
+    assert_eq!(cancelled.next().await.unwrap(), Err(LlmError::Cancelled));
+}
+
+#[tokio::test]
+#[ignore = "requires a local hybrid Qwen3 GGUF through RUST_RAG_TEST_GGUF"]
+async fn local_gguf_thinking_budget() {
+    let path = std::env::var_os("RUST_RAG_TEST_GGUF").expect("set an absolute local GGUF path");
+    let engine = NativeEngine::new(Duration::from_secs(30)).unwrap();
+    let (measurements, diagnostics) = mpsc::channel();
+    let provider = engine
+        .provider(
+            NativeModelConfig::new(PathBuf::from(path))
+                .unwrap()
+                .with_thinking(true),
+        )
+        .with_diagnostics(move |metrics| {
+            eprintln!("{}", serde_json::to_string(&metrics).unwrap());
+            let _ = measurements.send(metrics);
+        });
+    let mut greeting = request();
+    greeting.system_prompt.clear();
+    greeting.user_prompt = "Merhaba".into();
+    greeting.settings.max_output_tokens = 12;
+    let mut stream = provider
+        .generate_stream(greeting, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut ended_without_answer = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(text) => assert!(text.trim().is_empty(), "hidden reasoning was emitted"),
+            Err(LlmError::NativeNoAnswer) => ended_without_answer = true,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let metrics = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(metrics.reasoning_tokens > 0);
+    assert_eq!(metrics.generated_tokens, 12);
+    assert_eq!(metrics.stop_reason, Some("token_limit"));
+    assert!(ended_without_answer);
 }
 
 fn request() -> GenerationRequest {

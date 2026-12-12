@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { SettingsPanel } from "./SettingsPanel";
@@ -27,19 +27,19 @@ const settings: AppSettings = {
   customGpuLayers: null,
 };
 
-describe("SettingsPanel", () => {
-  it("announces settings save failures", () => {
+function renderSettings(current: AppSettings, saveError = "") {
+    const onChange = vi.fn();
     render(
       <SettingsPanel
-        settings={settings}
+        settings={current}
         settingsResponse={null}
         models={[]}
         providerStatus={null}
         hardware={null}
-        saveError="Credential storage is unavailable."
+        saveError={saveError}
         saving={false}
         previewMode={false}
-        onChange={vi.fn()}
+        onChange={onChange}
         onSave={vi.fn()}
         onRemoveApiKey={vi.fn()}
         onCheckProvider={vi.fn()}
@@ -49,9 +49,22 @@ describe("SettingsPanel", () => {
         isDark
       />,
     );
+    return onChange;
+}
 
+describe("SettingsPanel", () => {
+  it("announces settings save failures", () => {
+    renderSettings(settings, "Credential storage is unavailable.");
     expect(screen.getByRole("status")).toHaveTextContent(
       "Credential storage is unavailable.",
     );
+  });
+
+  it("lets a native user force the portable CPU backend", () => {
+    const onChange = renderSettings({ ...settings, provider: "native" });
+    const portable = screen.getByRole("checkbox", { name: "Use portable CPU backend" });
+    expect(portable).not.toBeChecked();
+    fireEvent.click(portable);
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ nativePortableCpu: true }));
   });
 });

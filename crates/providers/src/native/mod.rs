@@ -1,14 +1,19 @@
-//! In-process, offline GGUF generation. Each engine owns its worker and cache.
+//! Offline GGUF generation. Each engine owns its worker and cache.
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod cpu;
 mod llama;
 mod output;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod process;
 #[cfg(test)]
 mod tests;
 
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc as async_mpsc;
@@ -25,10 +30,51 @@ use output::OutputDecoder;
 pub const NATIVE_PROVIDER_ID: &str = "native";
 pub const DEFAULT_CONTEXT_WINDOW: usize = 4_096;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Entry point for the bundled worker's private stdio protocol.
+#[doc(hidden)]
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn run_windows_cpu_worker() -> std::io::Result<()> {
+    process::serve()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum NativeStage {
     Loading,
+    Preparing,
+    EvaluatingPrompt,
+    Thinking,
     Generating,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMetrics {
+    #[serde(skip_deserializing)]
+    pub cpu_backend: &'static str,
+    pub cpu_instruction_sets: Vec<String>,
+    pub peak_working_set_bytes: Option<u64>,
+    pub model_load_ms: Option<u64>,
+    pub context_creation_ms: Option<u64>,
+    pub prompt_tokens: usize,
+    pub prompt_evaluation_ms: Option<u64>,
+    pub prompt_tokens_per_second: Option<f64>,
+    pub first_sample_ms: Option<u64>,
+    pub first_visible_token_ms: Option<u64>,
+    pub generated_tokens: usize,
+    pub reasoning_tokens: usize,
+    pub generation_ms: Option<u64>,
+    pub tokens_per_second: Option<f64>,
+    pub total_ms: u64,
+    pub cpu_threads: i32,
+    pub batch_threads: i32,
+    pub prompt_batch: usize,
+    pub prompt_microbatch: usize,
+    #[serde(skip_deserializing)]
+    pub stop_reason: Option<&'static str>,
+}
+
+fn millis(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
 }
 
 /// Settings specific to a local model. Context, output and sampling limits
@@ -37,8 +83,14 @@ pub enum NativeStage {
 pub struct NativeModelConfig {
     path: PathBuf,
     threads: i32,
+    batch_threads: Option<i32>,
+    prompt_batch: usize,
+    prompt_microbatch: usize,
+    optimized_batches: Option<(usize, usize)>,
     thinking: bool,
+    portable_cpu: bool,
     memory_budget: Option<u64>,
+    output_timeout: Duration,
 }
 
 impl NativeModelConfig {
@@ -49,8 +101,14 @@ impl NativeModelConfig {
         Ok(Self {
             path,
             threads: threads as i32,
+            batch_threads: None,
+            prompt_batch: 32,
+            prompt_microbatch: 32,
+            optimized_batches: None,
             thinking: false,
+            portable_cpu: false,
             memory_budget: None,
+            output_timeout: Duration::from_secs(180),
         })
     }
 
@@ -79,9 +137,59 @@ impl NativeModelConfig {
         Ok(self)
     }
 
+    /// Set prompt-evaluation threads independently of autoregressive generation.
+    pub fn with_batch_threads(mut self, threads: usize) -> Result<Self, LlmError> {
+        if !(1..=256).contains(&threads) {
+            return Err(LlmError::Configuration(
+                "native batch threads must be between 1 and 256".into(),
+            ));
+        }
+        self.batch_threads = Some(threads as i32);
+        Ok(self)
+    }
+
+    /// A logical batch is one cancellation interval. Its microbatches bound each GGML operation.
+    pub fn with_prompt_batches(
+        mut self,
+        batch: usize,
+        microbatch: usize,
+    ) -> Result<Self, LlmError> {
+        Self::validate_prompt_batches(batch, microbatch)?;
+        self.prompt_batch = batch;
+        self.prompt_microbatch = microbatch;
+        Ok(self)
+    }
+
+    /// Tune the optimized worker while retaining portable cancellation intervals.
+    pub fn with_optimized_prompt_batches(
+        mut self,
+        batch: usize,
+        microbatch: usize,
+    ) -> Result<Self, LlmError> {
+        Self::validate_prompt_batches(batch, microbatch)?;
+        self.optimized_batches = Some((batch, microbatch));
+        Ok(self)
+    }
+
+    fn validate_prompt_batches(batch: usize, microbatch: usize) -> Result<(), LlmError> {
+        if !(1..=512).contains(&batch) || !(1..=batch).contains(&microbatch) {
+            return Err(LlmError::Configuration(
+                "native prompt batch must be 1 to 512 and microbatch must fit inside it".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn with_thinking(mut self, thinking: bool) -> Self {
         self.thinking = thinking;
+        self
+    }
+
+    /// Force the portable kernel even when an optimized worker is installed.
+    #[must_use]
+    pub fn with_portable_cpu(mut self, portable: bool) -> Self {
+        self.portable_cpu = portable;
         self
     }
 
@@ -90,6 +198,17 @@ impl NativeModelConfig {
     pub fn with_memory_budget(mut self, bytes: u64) -> Self {
         self.memory_budget = Some(bytes);
         self
+    }
+
+    /// Maximum time without visible output or a completed prompt batch.
+    pub fn with_output_timeout(mut self, timeout: Duration) -> Result<Self, LlmError> {
+        if timeout.is_zero() {
+            return Err(LlmError::Configuration(
+                "native output timeout must be positive".into(),
+            ));
+        }
+        self.output_timeout = timeout;
+        Ok(self)
     }
 }
 
@@ -111,6 +230,18 @@ impl NativeEngine {
 
     pub fn with_load_gate(idle_timeout: Duration, gate: NativeLoadGate) -> Result<Self, LlmError> {
         Self::spawn(llama::CpuBackend, idle_timeout, gate)
+    }
+
+    /// Enable a host-supplied, trusted Windows x64 worker. A missing worker
+    /// or unsupported CPU uses the portable backend in the current process.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn with_windows_cpu_worker(
+        idle_timeout: Duration,
+        gate: NativeLoadGate,
+        worker_path: PathBuf,
+    ) -> Result<Self, LlmError> {
+        validate_local_path(&worker_path)?;
+        Self::spawn(process::AdaptiveCpu::new(worker_path), idle_timeout, gate)
     }
 
     fn spawn<B: EngineBackend>(
@@ -142,6 +273,7 @@ impl NativeEngine {
                 .into_owned(),
             config,
             status: None,
+            diagnostics: None,
         }
     }
 }
@@ -152,6 +284,7 @@ pub struct NativeProvider {
     config: NativeModelConfig,
     model: String,
     status: Option<Arc<dyn Fn(NativeStage) + Send + Sync>>,
+    diagnostics: Option<Arc<dyn Fn(NativeMetrics) + Send + Sync>>,
 }
 
 impl NativeProvider {
@@ -159,6 +292,16 @@ impl NativeProvider {
     #[must_use]
     pub fn with_status(mut self, observer: impl Fn(NativeStage) + Send + Sync + 'static) -> Self {
         self.status = Some(Arc::new(observer));
+        self
+    }
+
+    /// Observe request timings and counts without model paths, prompts or output text.
+    #[must_use]
+    pub fn with_diagnostics(
+        mut self,
+        observer: impl Fn(NativeMetrics) + Send + Sync + 'static,
+    ) -> Self {
+        self.diagnostics = Some(Arc::new(observer));
         self
     }
 }
@@ -207,6 +350,7 @@ impl LlmProvider for NativeProvider {
         }
         let cancel = cancellation.child_token();
         let guard = cancel.clone().drop_guard();
+        let timed_out = Arc::new(AtomicBool::new(false));
         let (output, mut receiver) = async_mpsc::channel(16);
         let work = Work {
             config: self.config.clone(),
@@ -214,7 +358,13 @@ impl LlmProvider for NativeProvider {
             cancel: cancel.clone(),
             output,
             status: self.status.clone(),
+            diagnostics: self.diagnostics.clone(),
+            submitted: Instant::now(),
+            timed_out: Arc::clone(&timed_out),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            memory_pid: Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
         };
+        let output_timeout = self.config.output_timeout;
         self.engine
             .worker
             .try_send(work)
@@ -224,16 +374,28 @@ impl LlmProvider for NativeProvider {
             })?;
         Ok(Box::pin(async_stream::stream! {
             let _guard = guard;
+            let mut deadline = tokio::time::Instant::now() + output_timeout;
             loop {
                 let item = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Some(Err(LlmError::Cancelled)),
+                    () = cancel.cancelled() => Some(WorkerOutput::Finished(Err(LlmError::Cancelled))),
                     item = receiver.recv() => item,
+                    () = tokio::time::sleep_until(deadline) => {
+                        timed_out.store(true, Ordering::Relaxed);
+                        cancel.cancel();
+                        Some(WorkerOutput::Finished(Err(LlmError::NativeOutputTimeout)))
+                    },
                 };
                 match item {
-                    Some(Ok(Some(text))) => yield Ok(text),
-                    Some(Ok(None)) => break,
-                    Some(Err(error)) => { yield Err(error); break; }
+                    Some(WorkerOutput::Progress) => deadline = tokio::time::Instant::now() + output_timeout,
+                    Some(WorkerOutput::Text(text)) => {
+                        if !text.trim().is_empty() {
+                            deadline = tokio::time::Instant::now() + output_timeout;
+                        }
+                        yield Ok(text);
+                    }
+                    Some(WorkerOutput::Finished(Ok(()))) => break,
+                    Some(WorkerOutput::Finished(Err(error))) => { yield Err(error); break; }
                     None => { yield Err(LlmError::NativeUnavailable); break; }
                 }
             }
@@ -241,7 +403,11 @@ impl LlmProvider for NativeProvider {
     }
 }
 
-type WorkerOutput = Result<Option<String>, LlmError>;
+enum WorkerOutput {
+    Progress,
+    Text(String),
+    Finished(Result<(), LlmError>),
+}
 
 struct Work {
     config: NativeModelConfig,
@@ -249,6 +415,11 @@ struct Work {
     cancel: CancellationToken,
     output: async_mpsc::Sender<WorkerOutput>,
     status: Option<Arc<dyn Fn(NativeStage) + Send + Sync>>,
+    diagnostics: Option<Arc<dyn Fn(NativeMetrics) + Send + Sync>>,
+    submitted: Instant,
+    timed_out: Arc<AtomicBool>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    memory_pid: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Work {
@@ -263,9 +434,13 @@ impl Work {
     fn write(&self, text: String) -> Result<(), LlmError> {
         self.check_cancel()?;
         if !text.is_empty() {
-            self.send(Ok(Some(text)))?;
+            self.send(WorkerOutput::Text(text))?;
         }
         Ok(())
+    }
+
+    fn progress(&self) -> Result<(), LlmError> {
+        self.send(WorkerOutput::Progress)
     }
 
     fn send(&self, mut value: WorkerOutput) -> Result<(), LlmError> {
@@ -293,7 +468,26 @@ impl Work {
 trait EngineBackend: Send + 'static {
     type Model;
     fn load(&self, path: &Path, cancellation: &CancellationToken) -> Result<Self::Model, LlmError>;
-    fn generate(&self, model: &Self::Model, work: &Work) -> Result<(), LlmError>;
+    fn optimized(&self, _work: &Work) -> bool {
+        false
+    }
+    fn load_for(
+        &self,
+        path: &Path,
+        work: &Work,
+        _optimized: bool,
+    ) -> Result<Self::Model, LlmError> {
+        self.load(path, &work.cancel)
+    }
+    fn reusable(&self, _model: &Self::Model) -> bool {
+        true
+    }
+    fn generate(
+        &self,
+        model: &Self::Model,
+        work: &Work,
+        metrics: &mut NativeMetrics,
+    ) -> Result<(), LlmError>;
 }
 
 #[derive(Eq, PartialEq)]
@@ -301,6 +495,7 @@ struct ModelFile {
     path: PathBuf,
     bytes: u64,
     modified: Option<SystemTime>,
+    optimized: bool,
 }
 
 fn validate_local_path(path: &Path) -> Result<(), LlmError> {
@@ -341,6 +536,7 @@ fn inspect_model(path: &Path) -> Result<ModelFile, LlmError> {
         path,
         bytes: metadata.len(),
         modified: metadata.modified().ok(),
+        optimized: false,
     })
 }
 
@@ -366,8 +562,41 @@ fn run_worker<B: EngineBackend>(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let result = execute(&backend, &work, &mut cached, &gate).map(|()| None);
-        let _ = work.send(result);
+        let mut metrics = NativeMetrics {
+            cpu_backend: "portable",
+            cpu_threads: work.config.threads,
+            batch_threads: work.config.batch_threads.unwrap_or(work.config.threads),
+            prompt_batch: work.config.prompt_batch,
+            prompt_microbatch: work.config.prompt_microbatch,
+            ..NativeMetrics::default()
+        };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let memory = work
+            .diagnostics
+            .as_ref()
+            .and_then(|_| process::MemoryPeak::start(Arc::clone(&work.memory_pid)));
+        let result = execute(&backend, &work, &mut cached, &gate, &mut metrics);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(memory) = memory {
+            metrics.peak_working_set_bytes = memory.finish();
+        }
+        metrics.prompt_tokens_per_second = metrics
+            .prompt_evaluation_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| metrics.prompt_tokens as f64 * 1000.0 / ms as f64);
+        metrics.total_ms = millis(work.submitted);
+        metrics.stop_reason = match &result {
+            Err(LlmError::Cancelled) if work.timed_out.load(Ordering::Relaxed) => {
+                Some("output_timeout")
+            }
+            Err(LlmError::Cancelled) => Some("cancelled"),
+            Err(_) if metrics.stop_reason.is_none() => Some("error"),
+            _ => metrics.stop_reason,
+        };
+        if let Some(observer) = &work.diagnostics {
+            observer(metrics);
+        }
+        let _ = work.send(WorkerOutput::Finished(result));
     }
 }
 
@@ -376,9 +605,11 @@ fn execute<B: EngineBackend>(
     work: &Work,
     cached: &mut Option<(ModelFile, B::Model)>,
     gate: &NativeLoadGate,
+    metrics: &mut NativeMetrics,
 ) -> Result<(), LlmError> {
     work.check_cancel()?;
-    let file = inspect_model(&work.config.path)?;
+    let mut file = inspect_model(&work.config.path)?;
+    file.optimized = backend.optimized(work);
     if let Some(budget) = work.config.memory_budget {
         // The KV cache is model-dependent. This is an early admission estimate.
         let estimate = file
@@ -389,7 +620,10 @@ fn execute<B: EngineBackend>(
             return Err(LlmError::NativeOutOfMemory);
         }
     }
-    if cached.as_ref().is_none_or(|(current, _)| current != &file) {
+    if cached
+        .as_ref()
+        .is_none_or(|(current, model)| current != &file || !backend.reusable(model))
+    {
         drop(cached.take());
         work.report(NativeStage::Loading);
         let _load = loop {
@@ -400,12 +634,18 @@ fn execute<B: EngineBackend>(
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             }
         };
-        let loaded = backend.load(&file.path, &work.cancel);
+        let started = Instant::now();
+        let loaded = backend.load_for(&file.path, work, file.optimized);
+        metrics.model_load_ms = Some(millis(started));
         work.check_cancel()?;
         *cached = Some((file, loaded?));
     }
     work.check_cancel()?;
-    work.report(NativeStage::Generating);
+    work.report(NativeStage::Preparing);
     let (_, model) = cached.as_ref().ok_or(LlmError::NativeUnavailable)?;
-    backend.generate(model, work)
+    #[cfg(target_arch = "x86_64")]
+    metrics.cpu_instruction_sets.push("sse2".into());
+    #[cfg(target_arch = "aarch64")]
+    metrics.cpu_instruction_sets.push("neon".into());
+    backend.generate(model, work, metrics)
 }

@@ -341,8 +341,20 @@ An optional real-model Rust test uses a GGUF already owned by the tester:
 
 ```powershell
 $env:RUST_RAG_TEST_GGUF = 'C:\models\qwen3.gguf'
-cargo test -p rust-rag-providers --features native --locked local_gguf_smoke -- --ignored
+cargo test -p rust-rag-providers --features native --locked local_gguf_smoke -- --ignored --nocapture
+cargo test -p rust-rag-providers --features native --locked local_gguf_thinking_budget -- --ignored --nocapture
 ```
+
+The standalone smoke checks streamed Turkish output, a two-token limit on
+the resident model, and cancellation after an output chunk. The hybrid
+Qwen3 test exhausts a small reasoning budget and checks that the stream
+reports an error without exposing reasoning text.
+
+Desktop debug builds emit `native-diagnostics` records with retrieval and
+context preparation time, model load and context creation time, prompt
+evaluation time and token count, first sampled and first visible token time,
+generation duration and rate, token counts, CPU threads, and stop reason.
+These records omit model paths, documents, prompts and response text.
 
 For desktop acceptance, select an existing Qwen3 GGUF in setup or settings.
 Keep offline mode on, index a local document using the installed embedding
@@ -352,3 +364,218 @@ and subsequent idle release. Test both thinking modes with a hybrid Qwen3
 model. Validate the normal CI installers on clean machines with the existing
 ONNX Runtime, MSVC and WebView2 checks. The real GGUF and full installer checks
 were outside the local model-free run.
+
+### Phase 11.1.1 CPU benchmark
+
+Use the same existing Qwen3 GGUF for all runs, with the machine plugged in
+and no other benchmarks running. The provider example sends a fixed Turkish
+prompt in non-thinking mode, with a 4,096-token context, greedy sampling and
+12 output tokens. Its last argument enables a second, warm-model run that
+cancels 100 ms after prompt evaluation starts. It reports the time to stream
+cancellation and the time until the worker observes it. Sample the process's
+Windows `PeakWorkingSet64` while it runs to record resident memory.
+
+```powershell
+$model = 'C:\models\Qwen3-4B-Q4_K_M.gguf'
+cargo run -p rust-rag-providers --features native --example native_cpu_bench --locked --offline -- $model 4 4 32 32 cancel
+cargo run -p rust-rag-providers --features native --example native_cpu_bench --release --locked --offline -- $model 4 4 32 32 cancel
+```
+
+The four numeric arguments set generation threads, prompt threads, logical
+batch size and microbatch size. A larger logical batch can delay worker
+cancellation because the provider checks it between decode calls.
+
+For a host-specialized comparison, first establish x64 AVX2, FMA, F16C,
+BMI2 and SSE4.2 support with OS-aware CPU feature detection. In a separate
+shell, set `GGML_AVX`, `GGML_AVX2`, `GGML_FMA`, `GGML_F16C`, `GGML_BMI2`
+and `GGML_SSE42` to `ON` before repeating the release command. Use a fresh
+`CARGO_TARGET_DIR` for each CPU variant because the pinned binding reuses
+the CMake configuration in an existing target directory. Confirm
+`GGML_AVX2:BOOL=ON` in `CMakeCache.txt` and `/arch:AVX2` in the generated
+`ggml-cpu.vcxproj`. The default static distribution continues
+to use the portable configuration in `.cargo/config.toml`. Only run the
+specialized executable on matching hardware.
+
+Build `crates/providers/examples/upstream_cpu_bench.cpp` from an x64 Visual
+Studio developer prompt with `cl /O2 /MD /EHsc /std:c++17 /utf-8`. Add
+the pinned `llama-cpp-sys-2` source tree's `llama.cpp/include` and
+`llama.cpp/ggml/include` as `/I` arguments and link the same Cargo CMake
+output's `llama.lib`, `ggml.lib`, `ggml-cpu.lib` and `ggml-base.lib`, plus
+the Windows SDK's `Psapi.lib` and `Advapi32.lib`. The CMake libraries are under `out/build/src/Release` and
+`out/build/ggml/src/Release` in the dependency's Cargo build directory.
+Run the executable with the same arguments as the provider benchmark.
+This direct llama.cpp comparison uses the same Qwen3 ChatML segments and
+reports time to first sampled token. The provider also measures first
+visible text after stream decoding.
+
+The Windows comparison uses `llama-cpp-2` and `llama-cpp-sys-2` 0.1.161.
+The debug Rust build selects CMake `RelWithDebInfo` (`/O2 /Ob1 /DNDEBUG`)
+for the native C/C++ code. The Rust release build selects CMake `Release`
+(`/O2 /Ob2 /DNDEBUG`). The CMake `Debug` profile contains `/Od`, but was
+unused in both runs. The portable GGML configuration has CPU repacking
+enabled, OpenMP disabled, and no AVX2. The model loader uses the native
+automatic memory-mapping policy. Each generation creates its own context
+and KV cache, while a second request in the same engine reuses the model.
+
+The reference machine was an i5-10300H with four physical cores, eight
+logical CPUs and 16 GiB of RAM. OS-aware feature detection reported AVX,
+AVX2, FMA, F16C, BMI2 and SSE4.2. With four generation threads, four prompt
+threads and 32-token logical and physical batches, the runs used a 94-token
+prompt and generated 12 tokens.
+
+| CPU build | Prompt tokens/s | Generation tokens/s | First text | Model load | Peak working set | Prompt cancellation, worker |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust debug, portable | 0.71 | 0.67 | 133.19 s | 0.50 s | 2.95 GiB | 41.67 s |
+| Rust release, portable | 0.69 | 0.56 | 136.61 s | 0.48 s | 2.91 GiB | 48.96 s |
+| Rust release, AVX2 (two runs) | 15.96–25.70 | 7.34–7.86 | 6.52–9.50 s | 2.72–3.15 s | 4.22–4.60 GiB | 1.05–1.07 s |
+| Direct llama.cpp, AVX2 (two runs) | 23.48–25.99 | 5.33–6.25 | 6.61–7.51 s (first sample) | 2.88–3.38 s | 4.60 GiB | 1.01–1.59 s |
+| Rust release, AVX2 with CPU repacking off | 19.10 | 6.28 | 5.67 s | 0.64 s | 2.95 GiB | 1.86 s |
+
+The stream returned cancellation within the timer's 1 ms resolution in
+all timed provider runs. The native worker finished its active logical
+batch before releasing the request. The direct benchmark retains the
+context and clears its KV cache before the cancellation run. The provider
+retains the model and creates a fresh context for the second request.
+
+Additional AVX2 runs with the same model and request measured these
+thread and batch settings. Larger batches gave the worker fewer cancellation
+points. On this machine, four threads and a 32-token batch gave the best
+balance between throughput and worker cancellation among these trials.
+
+| Generation / prompt threads | Batch / microbatch | Prompt tokens/s | Generation tokens/s | First text | Prompt cancellation, worker |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2 / 2 | 32 / 32 | 14.14 | 4.77 | 9.92 s | — |
+| 8 / 8 | 32 / 32 | 7.03 | 0.39 | 16.51 s | — |
+| 4 / 8 | 32 / 32 | 8.43 | 6.36 | 14.41 s | — |
+| 4 / 4 | 64 / 64 | 27.03 | 6.78 | 6.71 s | 2.15 s |
+| 4 / 4 | 128 / 32 | 25.22 | 7.28 | 6.84 s | 3.64 s |
+| 4 / 4 | 128 / 128 | 25.89 | 6.56 | 6.98 s | 4.35 s |
+
+The last release variant uses `GGML_CPU_REPACK=OFF` in a separate CMake
+configuration while retaining AVX2, FMA and F16C. In this run the peak
+working set and model-load time were close to the portable build's, with
+lower steady generation throughput than either repacked AVX2 run. Peak
+memory includes mapped pages resident in the process. Repacking and
+filesystem cache state affect comparisons of loading and resident memory.
+
+Windows reported 2,496 MHz as the nominal frequency and 142% of nominal
+processor performance in one sample. Available RAM was 1.55–1.80 GiB in
+two samples with 39–256 page inputs per second. These are system-wide
+samples. The temperature sensor was inaccessible, so the run cannot
+quantify thermal throttling.
+
+The Windows provider suite passed 10 unit tests and 10 HTTP regressions.
+The two opt-in GGUF tests were skipped by that suite. The benchmark runs
+above used the existing real GGUF and checked visible output, the output
+token limit in the diagnostics, and cancellation. All four application
+RAG tests passed when linked with MSVC 14.44. No desktop release was built
+for this benchmark.
+
+### Phase 11.1.2 adaptive Windows CPU runtime
+
+Stage the worker with `.github/scripts/stage-native-cpu.ps1` in a dedicated
+Cargo target. Run `native_cpu_bench` from a separately built portable target.
+Set `RUST_RAG_BENCH_WORKER` to the absolute staged worker path and set
+`RUST_RAG_BENCH_EXPECT_BACKEND` to `avx2` on compatible hardware. Repeat with
+`RUST_RAG_BENCH_PORTABLE=1` and expected backend `portable` to test the manual
+override. Remove the override and point to a missing local file to exercise
+automatic fallback. `RUST_RAG_BENCH_SMOKE=1` uses a short greeting for the
+fallback check. The optional `cancel` argument runs a second request and
+tests both stream cancellation and worker cleanup.
+
+Desktop defaults use up to half the physical cores (maximum four) for
+Economy, up to four physical cores for Balanced and up to eight physical
+cores for Performance. An explicit thread count overrides these defaults
+within the detected logical CPU limit. The optimized worker uses the lower
+memory configuration for each profile. Performance uses 64-token prompt
+batches on the optimized path, while the portable path retains its 32-token
+cancellation interval. Diagnostic working-set figures are per-process
+maxima sampled every 100 ms. An optimized run reports the child process.
+
+On the i5-10300H with the existing 2,497,280,256-byte Qwen3-4B Q4_K_M file,
+each profile generated 12 separate chunks from the same 94-token prompt.
+
+| Profile | Threads | Logical / physical batch | Prompt tokens/s | Generation tokens/s | First visible text | Model load | Sampled peak working set | Worker cancel |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Manual portable | 4 | 32 / 32 | 0.76 | 0.68 | 125.25 s | 0.66 s | 2.95 GiB | 40.31 s |
+| Economy AVX2 | 2 | 32 / 32 | 12.05 | 4.79 | 8.75 s | 0.80 s | 2.95 GiB | 254 ms |
+| Balanced AVX2 | 4 | 32 / 32 | 12.13 | 5.17 | 8.64 s | 0.77 s | 2.95 GiB | 257 ms |
+| Performance AVX2 | 4 | 64 / 64 | 19.05 | 6.00 | 5.93 s | 0.87 s | 2.95 GiB | 236 ms |
+
+All four streams returned cancellation in under 1 ms. The timed cancellation
+starts during prompt evaluation. A missing-worker run automatically selected
+the portable backend, streamed four greeting chunks, and produced visible
+text after 42.25 s with a 31-token prompt. Unit tests simulate each required
+CPU or OS feature bit missing in turn.
+
+The provider suite passed 12 unit tests and 10 HTTP tests, with two opt-in
+GGUF tests ignored. The explicit real-model runs above cover the selected
+packaging architecture. The four application and citation tests, desktop
+debug type check, TypeScript checks, and both SettingsPanel tests passed.
+
+A solid-LZMA NSIS fixture used an existing debug desktop PE, the staged
+AVX2 worker, the official app-local MSVC files and the native notices. The
+full payload passed the runtime audit using `dumpbin` PE import data. A
+second smoke test ran actual Qwen3 inference with the worker extracted from
+that fixture. The audit rejected both a missing worker and a different PE
+under the worker's name. The fixture verifies payload checks and the worker
+beside its packaged runtimes. Release bundling and clean-machine installation
+remain Windows CI verification steps.
+
+The final Windows worker build streamed four chunks for a real GGUF greeting.
+Closing its input pipe during prompt evaluation stopped the process in 359 ms.
+Closing the pipe 100 ms after requesting model load also stopped the process
+within the timer's first millisecond. Both processes exited without a forced
+kill, and the worker process check was clear after both runs.
+
+### Preliminary LM Studio measurements
+
+These preliminary competitor measurements came from the same physical laptop
+and the same `Qwen3-4B-Q4_K_M.gguf` model. The laptop had an Intel Core
+i5-10300H, 16 GB RAM and a GTX 1650 with 4 GB VRAM. The NVIDIA driver was
+572.61 and reported CUDA compatibility 12.8. Output lengths differ from the
+rust-rag measurements. Prompt, cache state and generation settings were not
+matched across products, so these observations cannot establish a like-for-like
+speedup.
+
+| LM Studio run | Generation tokens/s | Output tokens | First token | Run settings and observations |
+| --- | ---: | ---: | ---: | --- |
+| CPU | 5.04 | 200 | 1.21 s | GPU offload 0, context 4,096, 4 CPU threads, thinking disabled |
+| GPU | 43.20 | 199 | 0.10 s | 3,086 MiB total observed VRAM, 93% GPU utilization, 68 °C, 49/50 W |
+
+### Real-device follow-up
+
+The original standalone smoke completed in 46.62 s with the existing
+Qwen3-4B-Q4_K_M GGUF. A subsequent timed run showed that a 33-token
+prompt took 39.89 s to evaluate on the portable CPU backend. This
+isolated the delay from the worker queue, React and UTF-8 buffering.
+
+A debug desktop build was tested through its real local WebView in an
+isolated offline profile. It reused the existing GGUF and multilingual-e5-small
+files. The test imported a synthetic one-page PDF and checked the answer
+and its persisted source metadata.
+
+| Measurement | Native greeting | PDF question |
+| --- | ---: | ---: |
+| Retrieval and context preparation | Skipped | 22 ms |
+| Model loading | 711 ms | Reused |
+| Prompt tokens | 15 | 309 |
+| Prompt evaluation | 26.91 s | 422.79 s |
+| First visible text in WebView | 28.04 s | 438.31 s |
+| Generated tokens | 25 | 24 |
+| Generation speed | 0.57 tokens/s | 0.60 tokens/s |
+| Total WebView turn | 71.86 s | 478.28 s |
+
+Both streams emitted multiple visible updates. The PDF answer returned
+`KIVILCIM-73` and cited `[S1]` on page 1 of the fixture. A cancelled
+turn reached the UI and persistence in 1.31 s from submission. Native
+work stopped at its next prompt batch boundary. The PDF run used four
+inference threads on an eight-logical-core host and peaked at 3.74 GiB
+of application working set. A separate WebView check confirmed that the
+native provider is labeled local even with the application offline toggle
+turned off. The final standalone run stopped at exactly two output tokens
+when requested. In thinking mode, the same model generated 12 hidden
+tokens, exposed zero visible tokens, and returned the no-answer error at
+the limit. No models were downloaded. These results
+validate the debug desktop pipeline. CPU prompt evaluation is still slow,
+and the installer has not been rebuilt for this follow-up.

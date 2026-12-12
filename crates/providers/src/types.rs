@@ -41,7 +41,7 @@ impl GenerationSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GenerationRequest {
     pub system_prompt: String,
     pub user_prompt: String,

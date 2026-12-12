@@ -13,6 +13,8 @@ pub enum LlmError {
     NativeBusy,
     NativeOutOfMemory,
     NativeDecode,
+    NativeOutputTimeout,
+    NativeNoAnswer,
     Cancelled,
 }
 
@@ -39,6 +41,8 @@ impl fmt::Display for LlmError {
             Self::NativeBusy => formatter.write_str("native inference is busy; try again after the current request"),
             Self::NativeOutOfMemory => formatter.write_str("insufficient memory for this native model or context"),
             Self::NativeDecode => formatter.write_str("native inference could not decode the current token batch"),
+            Self::NativeOutputTimeout => formatter.write_str("native inference timed out waiting for visible output"),
+            Self::NativeNoAnswer => formatter.write_str("the native model stopped without a visible answer; disable thinking or increase the output budget"),
         }
     }
 }

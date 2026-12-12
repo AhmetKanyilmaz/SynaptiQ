@@ -204,6 +204,11 @@ jobs:
         shell: bash
         run: bash .github/scripts/stage-msvc-runtime.sh
 
+      - name: Stage the optimized Windows CPU worker
+        if: matrix.group == 'windows'
+        shell: pwsh
+        run: ./.github/scripts/stage-native-cpu.ps1 -TargetDir (Join-Path $env:RUNNER_TEMP 'rust-rag-windows-avx2')
+
       # Bundles produced here are unsigned. Signing/notarization is a manual
       # follow-up step documented in RELEASE.md.
       - name: Build Tauri bundles (${{ matrix.bundles }})

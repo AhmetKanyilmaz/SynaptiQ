@@ -36,6 +36,7 @@ const browserSettings: AppSettings = {
   endpoint: "http://127.0.0.1:11434",
   nativeModelPath: null,
   nativeThreads: null,
+  nativePortableCpu: false,
   nativeThinking: false,
   nativeContextWindow: 4096,
   embeddingModel: "multilingual-e5-small",

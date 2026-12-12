@@ -28,6 +28,25 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    fn native_engine(&self) -> Result<&NativeEngine, &rust_rag_providers::LlmError> {
+        self.native_engine
+            .get_or_init(|| {
+                let idle = std::time::Duration::from_secs(120);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if let Ok(executable) = std::env::current_exe()
+                    && let Some(directory) = executable.parent()
+                {
+                    return NativeEngine::with_windows_cpu_worker(
+                        idle,
+                        Default::default(),
+                        directory.join("rust-rag-cpu-avx2.exe"),
+                    );
+                }
+                NativeEngine::new(idle)
+            })
+            .as_ref()
+    }
+
     fn new(data_dir: PathBuf, settings: DesktopSettings) -> Self {
         // Detection runs once at startup using the saved profile so the chosen
         // limits survive an application restart. An invalid profile falls back

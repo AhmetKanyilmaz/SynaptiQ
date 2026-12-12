@@ -169,6 +169,12 @@ export function SettingsPanel({
                   />
                 </label>
                 <label className="field">
+                  <span>{t("nativePortableCpu")}</span>
+                  <input type="checkbox" checked={settings.nativePortableCpu ?? false}
+                    onChange={(event) => update("nativePortableCpu", event.target.checked)}
+                  />
+                </label>
+                <label className="field">
                   <span>{t("nativeThinking")}</span>
                   <input type="checkbox" checked={settings.nativeThinking}
                     onChange={(event) => update("nativeThinking", event.target.checked)}

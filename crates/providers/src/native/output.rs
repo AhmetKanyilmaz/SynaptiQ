@@ -18,6 +18,10 @@ impl Default for OutputDecoder {
 }
 
 impl OutputDecoder {
+    pub(super) fn is_reasoning(&self) -> bool {
+        self.reasoning
+    }
+
     pub(super) fn push(&mut self, bytes: &[u8]) -> String {
         self.decode(bytes, false)
     }

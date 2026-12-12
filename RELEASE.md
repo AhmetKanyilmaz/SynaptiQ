@@ -85,9 +85,9 @@ npm ci
 npm run tauri -- build --bundles appimage -- --locked   # Linux
 npm run tauri -- build --bundles dmg -- --locked        # macOS
 
-# Windows (Git Bash): stage the MSVC redistributable first, the build fails fast
-# if the DLLs are missing.
+# Windows (Git Bash): stage the MSVC redistributable and AVX2 worker.
 bash ../../.github/scripts/stage-msvc-runtime.sh
+powershell.exe -NoProfile -File ../../.github/scripts/stage-native-cpu.ps1
 npm run tauri -- build --bundles nsis -- --locked
 ```
 
@@ -119,6 +119,16 @@ platform runtime checks. The Windows audit also checks the packaged notice
 and rejects shared llama.cpp/GGML dependencies. End users select an existing
 GGUF file in the app. Model weights have their own license and provenance,
 independent of the inference engine. No model files are supplied in a bundle.
+
+The Windows bundle includes `rust-rag-cpu-avx2.exe` alongside the portable
+desktop binary. `.github/scripts/stage-native-cpu.ps1` builds just the worker
+in a separate Cargo target, checks the generated MSVC CPU flags and stages
+the artifact. The worker links llama.cpp and GGML statically, uses the same
+app-local MSVC DLLs and builds with CPU weight repacking disabled. Use the
+normal installer workflow to build and audit the single setup executable.
+The runtime audit compares the worker byte for byte with the staged binary,
+checks its PE architecture and imports, and checks the existing notices,
+MSVC payload and static ONNX Runtime requirements.
 
 | Platform | Handled automatically | Still required on the host |
 | --- | --- | --- |

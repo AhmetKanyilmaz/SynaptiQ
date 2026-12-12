@@ -707,9 +707,9 @@ pub(crate) fn native_cpu_limits(
     let logical = cpu.logical_cores.unwrap_or(1);
     let physical = cpu.physical_cores.unwrap_or(logical).min(logical);
     let automatic = match profile {
-        PerformanceProfile::Economy => physical.div_ceil(2),
-        PerformanceProfile::Performance => logical,
-        PerformanceProfile::Balanced | PerformanceProfile::Custom => physical,
+        PerformanceProfile::Economy => physical.div_ceil(2).min(4),
+        PerformanceProfile::Performance => physical.min(8),
+        PerformanceProfile::Balanced | PerformanceProfile::Custom => physical.min(4),
     };
     let reserve = u64::from(profile.tuning(custom)?.memory_reserve_percent);
     let memory = detect_memory(&system);

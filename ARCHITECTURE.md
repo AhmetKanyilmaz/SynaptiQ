@@ -207,6 +207,14 @@ Hybrid Qwen3 templates support an explicit thinking switch. Reasoning blocks
 are filtered before streaming answer text or preserving citations. Partial
 UTF-8 sequences are retained across token boundaries.
 
+The desktop sends exact native greetings directly through the shared answer
+stream and skips retrieval. Document questions continue through the grounded
+pipeline. The native worker reports loading, context preparation, prompt
+evaluation, reasoning and generation separately. A cancellation check runs
+between bounded prompt batches and generation tokens. The stream can time
+out when neither prompt batches nor visible output advance. A generation
+that exhausts its budget in hidden reasoning returns an explicit error.
+
 The native provider uses filesystem access and invokes no network client.
 Direct URLs and UNC paths are rejected. The engine relies on the host to
 select trusted local files and to control OS-mounted filesystems. A request
@@ -214,6 +222,23 @@ that exceeds the estimated memory budget fails before load. A context
 allocation failure also surfaces as an error. The estimate cannot impose a
 hard OS memory limit. A model that fails native parsing returns an error
 without trying another provider or downloading a replacement.
+
+On Windows x64 a host can supply the absolute path to a trusted AVX2 worker
+with `NativeEngine::with_windows_cpu_worker`. The desktop resolves this path
+beside its own executable. The portable parent checks the CPU feature baseline
+and OS-managed AVX register state before spawning the worker. The existing
+engine uses one resident model across both choices. Changing the selection
+releases the previous model. The worker uses a bounded private stdio protocol,
+and the parent terminates it on cancellation, idle eviction or engine drop.
+The worker watches the input pipe during model loading and generation and
+exits when its parent closes the pipe or terminates unexpectedly.
+The host can force the portable engine per model configuration.
+
+The pinned GGML directory loader loads candidate DLLs before consulting the
+CPU score function. The Windows package therefore uses separately built,
+statically linked executables. Each engine's optional worker process has an
+isolated model and process lifetime. Its diagnostics report the selected CPU
+profile, thread counts, batching, latency and sampled process working set.
 
 The Tauri desktop owns its engine through application state and uses the Rust
 stream through the existing retrieval and conversation code. Setup and

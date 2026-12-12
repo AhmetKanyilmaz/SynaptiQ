@@ -9,9 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use rust_rag_application::{AnswerEvent, ChatTurn, Citation, RagAnswer, RagOptions, answer_stream};
+use rust_rag_application::{
+    AnswerEvent, ChatTurn, Citation, RagAnswer, RagOptions, answer_stream, greeting_stream,
+    is_greeting,
+};
 use rust_rag_ingestion::{IngestionConfig, ingest_bytes, ingest_file};
-use rust_rag_providers::native::{NativeEngine, NativeModelConfig, NativeStage};
+use rust_rag_providers::native::{NativeModelConfig, NativeStage};
 use rust_rag_providers::{
     GenerationSettings, LlmProvider, OllamaProvider, ProviderConfig, ProviderKind,
     cancellation_token,
@@ -1984,40 +1987,54 @@ fn create_provider(
             .native_model_path
             .clone()
             .ok_or("select a local GGUF model")?;
+        let profile = settings.performance_profile()?;
         let (threads, budget) = crate::hardware::native_cpu_limits(
-            settings.performance_profile()?,
+            profile,
             settings.custom_performance(),
             settings.native_threads,
         )?;
         let mut config = NativeModelConfig::new(path)
             .and_then(|config| config.with_threads(threads))
             .map_err(|error| error.to_string())?
-            .with_thinking(settings.native_thinking);
+            .with_thinking(settings.native_thinking)
+            .with_portable_cpu(settings.native_portable_cpu);
+        if profile == crate::hardware::PerformanceProfile::Performance {
+            config = config
+                .with_optimized_prompt_batches(64, 64)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(budget) = budget {
             config = config.with_memory_budget(budget);
         }
-        let engine = state
-            .native_engine
-            .get_or_init(|| NativeEngine::new(std::time::Duration::from_secs(120)))
-            .as_ref()
-            .map_err(|error| error.to_string())?;
+        let engine = state.native_engine().map_err(|error| error.to_string())?;
         let provider = engine.provider(config);
         return Ok(Box::new(if let Some((app, generation_id)) = events {
-            provider.with_status(move |stage| {
-                let _ = emit_chat(
-                    &app,
-                    ChatEvent {
-                        generation_id: generation_id.clone(),
-                        kind: match stage {
-                            NativeStage::Loading => "nativeLoading",
-                            NativeStage::Generating => "nativeGenerating",
+            let metrics_app = app.clone();
+            let metrics_id = generation_id.clone();
+            provider
+                .with_status(move |stage| {
+                    let _ = emit_chat(
+                        &app,
+                        ChatEvent {
+                            generation_id: generation_id.clone(),
+                            kind: match stage {
+                                NativeStage::Loading => "nativeLoading",
+                                NativeStage::Preparing => "nativePreparing",
+                                NativeStage::EvaluatingPrompt => "nativeEvaluating",
+                                NativeStage::Thinking => "nativeThinkingStage",
+                                NativeStage::Generating => "nativeGenerating",
+                            },
+                            text: None,
+                            answer: None,
+                            error: None,
                         },
-                        text: None,
-                        answer: None,
-                        error: None,
-                    },
-                );
-            })
+                    );
+                })
+                .with_diagnostics(move |metrics| {
+                    let payload =
+                        serde_json::json!({ "generationId": metrics_id, "inference": metrics });
+                    emit_native_diagnostics(&metrics_app, payload);
+                })
         } else {
             provider
         }));
@@ -2036,6 +2053,12 @@ fn create_provider(
     )
     .and_then(ProviderConfig::create_provider)
     .map_err(|error| error.to_string())
+}
+
+fn emit_native_diagnostics(app: &AppHandle, payload: serde_json::Value) {
+    #[cfg(debug_assertions)]
+    eprintln!("native-diagnostics {payload}");
+    let _ = app.emit("rust-rag://native-diagnostics", payload);
 }
 
 fn conversation_message_payloads(
@@ -2945,11 +2968,7 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
         .build()
         .map_err(|_| "chat runtime could not be started".to_owned())?;
     runtime_builder.block_on(async move {
-        let embedding_model = settings.embedding_kind()?;
-        let model_dir = data_dir.join("models");
-        let mut lease = runtime
-            .acquire(embedding_model, &model_dir, embedding_batch_size)
-            .map_err(|error| error.to_string())?;
+        let is_native = settings.provider_kind()? == ProviderKind::Native;
         let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
         let options = RagOptions {
             retrieval: SearchOptions {
@@ -2962,7 +2981,7 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
             },
             context_token_budget: settings.context_token_budget,
             generation: GenerationSettings {
-                context_window: if settings.provider_kind()? == ProviderKind::Native {
+                context_window: if is_native {
                     settings.native_context_window
                 } else {
                     settings.context_window
@@ -2975,17 +2994,45 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
         // is released as soon as the stream is created: streaming generation
         // must not hold the embedding lock, otherwise a concurrent import or a
         // cached-model release would block for the whole answer.
-        let stream = answer_stream(
-            &store,
-            lease.provider(),
-            provider.as_ref(),
-            &request.question,
-            &history,
-            &options,
-            cancellation.clone(),
-        )
-        .await;
-        drop(lease);
+        let stream = if is_native && is_greeting(&request.question) {
+            greeting_stream(
+                provider.as_ref(),
+                &request.question,
+                &options.generation,
+                cancellation.clone(),
+            )
+            .await
+        } else {
+            let embedding_model = settings.embedding_kind()?;
+            let mut lease = runtime
+                .acquire(
+                    embedding_model,
+                    &data_dir.join("models"),
+                    embedding_batch_size,
+                )
+                .map_err(|error| error.to_string())?;
+            let started = std::time::Instant::now();
+            let stream = answer_stream(
+                &store,
+                lease.provider(),
+                provider.as_ref(),
+                &request.question,
+                &history,
+                &options,
+                cancellation.clone(),
+            )
+            .await;
+            if is_native {
+                emit_native_diagnostics(
+                    app,
+                    serde_json::json!({
+                        "generationId": request.generation_id,
+                        "retrievalMs": started.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
+            stream
+        };
         let mut stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
