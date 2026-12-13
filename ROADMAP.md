@@ -416,6 +416,10 @@ work on Windows. The native engine still requires its own installer check.
 - [x] Isolate CUDA inference, add device and memory checks, explicit fallback
   diagnostics, localized backend selection and a repeatable benchmark matrix.
 - [x] Add hash-pinned CUDA staging and payload checks to the single NSIS job.
+- [x] Pin the Windows host and AVX2 generator to VS 2022, check x64
+  compilation before CUDA and exclude CMake targets from the Rust cache.
+- [x] Save the verified multi-architecture CUDA worker before NSIS packaging
+  and recheck its digest and build settings on exact cache hits.
 - [x] Verify offline GTX 1650 inference, Turkish streaming, cancellation,
   thinking limits, full and partial offload with both local Qwen3 models,
   and the SM 7.5 NSIS payload size in a controlled packaging fixture.

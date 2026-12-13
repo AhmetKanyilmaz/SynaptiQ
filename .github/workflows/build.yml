@@ -131,33 +131,12 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # dtolnay/rust-toolchain master
         with:
           toolchain: "1.100.1"
+          components: rustfmt
 
       - name: Verify Windows native build tools
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vsJson = & $vswhere -latest -products '*' -version '[17.14,)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json
-          if ($LASTEXITCODE -ne 0) { throw 'Could not query the Visual Studio installation.' }
-          $vs = ($vsJson | Out-String | ConvertFrom-Json -NoEnumerate)[0]
-          if (!$vs) {
-            throw 'The runner needs Visual Studio 2022 17.14 or newer with the x64 C++ toolset.'
-          }
-          $vsMajor = ([version]$vs.installationVersion).Major
-          $cmakeHelp = cmake --help | Out-String
-          if ($LASTEXITCODE -ne 0 -or $cmakeHelp -notmatch "Visual Studio $vsMajor ") {
-            throw 'The runner needs a CMake version supporting its Visual Studio generator.'
-          }
-          cmake --version
-          Write-Host "Visual Studio ${vsMajor} with x64 MSVC: $($vs.installationPath)"
-          $clang = Join-Path $env:ProgramFiles 'LLVM/bin'
-          if (!(Test-Path (Join-Path $clang 'libclang.dll'))) {
-            $clang = Join-Path $vs.installationPath 'VC/Tools/Llvm/x64/bin'
-            if (!(Test-Path (Join-Path $clang 'libclang.dll'))) {
-              throw 'The runner needs LLVM/libclang for llama-cpp-sys-2 bindgen.'
-            }
-          }
-          "LIBCLANG_PATH=$clang" >> $env:GITHUB_ENV
+        run: ./.github/scripts/windows-msvc.ps1 -Preflight
 
       - name: Locate macOS libclang
         if: runner.os == 'macOS'
@@ -170,7 +149,9 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
         with:
-          shared-key: installers-${{ matrix.name }}
+          # Never restore generated CMake projects from a different Windows image.
+          shared-key: ${{ matrix.group == 'windows' && 'registry-vs2022' || 'installers' }}-${{ matrix.name }}
+          cache-targets: ${{ matrix.group != 'windows' }}
           cache-on-failure: true
 
       - name: Cache prebuilt ONNX Runtime binaries
@@ -207,18 +188,47 @@ jobs:
       - name: Stage the optimized Windows CPU worker
         if: matrix.group == 'windows'
         shell: pwsh
-        run: ./.github/scripts/stage-native-cpu.ps1 -TargetDir (Join-Path $env:RUNNER_TEMP 'rust-rag-windows-avx2')
+        run: |
+          ./.github/scripts/windows-msvc.ps1
+          ./.github/scripts/stage-native-cpu.ps1 -TargetDir (Join-Path $env:RUNNER_TEMP 'rust-rag-windows-avx2')
+
+      - name: Restore isolated CUDA worker
+        if: matrix.group == 'windows'
+        id: cuda-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/rr-cu/verified-worker
+          key: cuda-v1-win2022-x64-12.8.1-msvc${{ env.RUST_RAG_MSVC }}-sm75-80-89-90-100-120-rust1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/**', 'crates/providers/Cargo.toml', 'crates/providers/build.rs', 'crates/providers/src/**', '.github/scripts/stage-native-cuda.ps1', '.github/scripts/windows-msvc.ps1') }}
 
       - name: Build isolated CUDA worker and stage NVIDIA redistributables
         if: matrix.group == 'windows'
         shell: pwsh
-        run: ./.github/scripts/stage-native-cuda.ps1 -PrepareToolkit -TargetDir (Join-Path $env:RUNNER_TEMP 'rr-cu')
+        run: |
+          $reuse = '${{ steps.cuda-cache.outputs.cache-hit }}' -eq 'true'
+          ./.github/scripts/stage-native-cuda.ps1 -PrepareToolkit -ReuseWorker:$reuse -TargetDir (Join-Path $env:RUNNER_TEMP 'rr-cu')
+
+      # Save now, independently of the later Tauri build and NSIS audit.
+      - name: Save verified CUDA worker
+        if: matrix.group == 'windows' && steps.cuda-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/rr-cu/verified-worker
+          key: ${{ steps.cuda-cache.outputs.cache-primary-key }}
 
       # Bundles produced here are unsigned. Signing/notarization is a manual
       # follow-up step documented in RELEASE.md.
-      - name: Build Tauri bundles (${{ matrix.bundles }})
+      - name: Build Windows Tauri bundle (nsis)
+        if: matrix.group == 'windows'
         working-directory: apps/desktop
-        run: npm run tauri -- build --bundles "${{ matrix.bundles }}" ${{ matrix.group == 'windows' && '--config src-tauri/tauri.cuda.conf.json' || '' }} -- --locked
+        shell: pwsh
+        run: |
+          ../../.github/scripts/windows-msvc.ps1
+          npm run tauri -- build --bundles nsis --config src-tauri/tauri.cuda.conf.json -- --locked
+
+      - name: Build Tauri bundles (${{ matrix.bundles }})
+        if: matrix.group != 'windows'
+        working-directory: apps/desktop
+        run: npm run tauri -- build --bundles "${{ matrix.bundles }}" -- --locked
 
       - name: Verify portable Windows GGML settings
         if: matrix.group == 'windows'

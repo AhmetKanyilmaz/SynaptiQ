@@ -2,6 +2,7 @@
 param(
     [string]$TargetDir = (Join-Path ([IO.Path]::GetTempPath()) 'rust-rag-cuda'),
     [switch]$PrepareToolkit,
+    [switch]$ReuseWorker,
     [switch]$Offline,
     [switch]$LocalSm75
 )
@@ -9,6 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $target = [IO.Path]::GetFullPath($TargetDir)
+if ($ReuseWorker -and (!$PrepareToolkit -or $LocalSm75)) { throw 'Only the multi-architecture CI worker is reusable.' }
 if ($Offline -and $PrepareToolkit) { throw 'Toolkit preparation requires explicit network access.' }
 if ($PrepareToolkit) {
     $sdk = Join-Path $target 'sdk'
@@ -39,6 +41,7 @@ if ($PrepareToolkit) {
     if (!$vs) { throw 'CUDA 12.8 requires Visual Studio 2022 on the installer runner.' }
     Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
     Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -vcvars_ver=14.44'
+    if ($env:RUST_RAG_MSVC -and $env:VCToolsVersion -ne $env:RUST_RAG_MSVC) { throw 'CUDA compiler differs from the cache key.' }
     $env:PATH = "$sdk/bin;$vs/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja;$env:PATH"
     $env:CMAKE_GENERATOR = 'Ninja'
     $env:CUDACXX = "$sdk/bin/nvcc.exe"
@@ -61,13 +64,24 @@ $arguments = @('build','--message-format=json-render-diagnostics','--release','-
 if ($Offline) { $arguments += '--offline' }
 Push-Location $root
 try {
-    $messages = & cargo @arguments | ForEach-Object {
-        $entry = ConvertFrom-Json -InputObject $_
-        if ($entry.reason -eq 'build-script-executed' -and $entry.package_id -match 'llama-cpp-sys-2[@#]0\.1\.161$') { $entry }
+    # Restore only the worker and its verification records, never a generated
+    # CMake project, compiler, SDK or DLL. Revalidate redistributables on hits.
+    $verified = Join-Path $target 'verified-worker'
+    $worker = Join-Path $verified 'rust-rag-cuda.exe'
+    if ($ReuseWorker) {
+        if ((Get-FileHash -LiteralPath $worker).Hash -ne (Get-Content -LiteralPath "$verified/worker.sha256" -Raw).Trim()) {
+            throw 'CUDA worker cache checksum mismatch.'
+        }
+        $cache = "$verified/flags.txt"
+    } else {
+        $messages = & cargo @arguments | ForEach-Object {
+            $entry = ConvertFrom-Json -InputObject $_
+            if ($entry.reason -eq 'build-script-executed' -and $entry.package_id -match 'llama-cpp-sys-2[@#]0\.1\.161$') { $entry }
+        }
+        if ($LASTEXITCODE) { throw 'CUDA worker compilation failed.' }
+        if (@($messages).Count -ne 1) { throw 'Expected the pinned llama.cpp FFI build.' }
+        $cache = Join-Path $messages.out_dir 'build/CMakeCache.txt'
     }
-    if ($LASTEXITCODE) { throw 'CUDA worker compilation failed.' }
-    if (@($messages).Count -ne 1) { throw 'Expected the pinned llama.cpp FFI build.' }
-    $cache = Join-Path $messages.out_dir 'build/CMakeCache.txt'
     $flags = @{
         CMAKE_CUDA_ARCHITECTURES = $env:CMAKE_CUDA_ARCHITECTURES
         GGML_CUDA = 'ON'
@@ -79,9 +93,22 @@ try {
         BUILD_SHARED_LIBS = 'OFF'
         GGML_BACKEND_DL = 'OFF'
     }
-    foreach ($key in $flags.Keys) {
-        if (!(Select-String -LiteralPath $cache -Pattern "^${key}:[^=]+=$($flags[$key])$" -Quiet)) {
+    $checked = foreach ($key in $flags.Keys) {
+        $setting = Select-String -LiteralPath $cache -Pattern "^${key}:[^=]+=$($flags[$key])$"
+        if (!$setting) {
             throw "Unexpected CUDA build setting: $key"
+        }
+        $setting.Line
+    }
+    if (!$ReuseWorker) {
+        $built = "$target/release/rust-rag-cuda.exe"
+        if ($PrepareToolkit -and !$LocalSm75) {
+            New-Item -Path $verified -ItemType Directory -Force | Out-Null
+            Copy-Item -LiteralPath $built -Destination $worker -Force
+            (Get-FileHash -LiteralPath $worker).Hash | Set-Content "$verified/worker.sha256"
+            $checked | Set-Content "$verified/flags.txt"
+        } else {
+            $worker = $built
         }
     }
     $stage = Join-Path $root 'apps/desktop/src-tauri/native-cuda'
@@ -100,5 +127,5 @@ try {
         $name = if ($component -eq 'cuda_cudart') { 'NVIDIA-CUDA-LICENSE.txt' } else { 'NVIDIA-CUBLAS-LICENSE.txt' }
         Copy-Item -LiteralPath $notice -Destination "$stage/$name" -Force
     }
-    Copy-Item -LiteralPath "$target/release/rust-rag-cuda.exe" -Destination $stage -Force
+    Copy-Item -LiteralPath $worker -Destination $stage -Force
 } finally { Pop-Location }
