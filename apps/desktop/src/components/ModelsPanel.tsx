@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   CircleAlert,
   Cpu,
@@ -24,6 +24,7 @@ type Props = {
   localModels: LocalModelInfo[];
   download: ModelDownloadEvent | null;
   previewMode: boolean;
+  nativePanel?: ReactNode;
   onDownload: (modelId: string, kind: "embedding" | "ollama") => void;
   onCancelDownload: (requestId: string) => void;
   onDeleteLocalModel: (model: LocalModelInfo) => void;
@@ -61,6 +62,7 @@ export function ModelsPanel({
   localModels,
   download,
   previewMode,
+  nativePanel,
   onDownload,
   onCancelDownload,
   onDeleteLocalModel,
@@ -69,8 +71,8 @@ export function ModelsPanel({
   onSelectGenerationModel,
   onVerifyEmbeddingModel,
 }: Props) {
-  const [section, setSection] = useState<"generation" | "embedding">(
-    "generation",
+  const [section, setSection] = useState<"native" | "generation" | "embedding">(
+    nativePanel && settings.provider === "native" ? "native" : "generation",
   );
   const [generationTab, setGenerationTab] = useState<"installed" | "available">(
     "installed",
@@ -123,10 +125,12 @@ export function ModelsPanel({
           <p className="eyebrow">{t("models")}</p>
           <h1 id="models-heading">{t("modelsTitle")}</h1>
         </div>
-        <span className="local-only-badge">
-          <Cpu size={15} aria-hidden="true" />
-          {t("offline")}
-        </span>
+        {settings.offlineMode && (
+          <span className="local-only-badge">
+            <Cpu size={15} aria-hidden="true" />
+            {t("offline")}
+          </span>
+        )}
       </div>
 
       {previewMode ? (
@@ -152,16 +156,27 @@ export function ModelsPanel({
                 </p>
               </div>
             </div>
-            <p className="ollama-state" role="status">
+            {section === "generation" && <p className="ollama-state" role="status">
               {system?.ollamaRunning
                 ? `${t("setupOllamaRunning")}${
                     system.ollamaVersion ? ` · ${system.ollamaVersion}` : ""
                   }`
                 : system?.ollamaError ?? t("setupOllamaStopped")}
-            </p>
+            </p>}
           </section>
 
           <div className="model-section-tabs" role="tablist" aria-label={t("modelLibrary")}>
+            {nativePanel && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={section === "native"}
+                className={section === "native" ? "model-tab-selected" : "model-tab"}
+                onClick={() => setSection("native")}
+              >
+                {t("nativeModels")}
+              </button>
+            )}
             <button
               type="button"
               role="tab"
@@ -169,7 +184,7 @@ export function ModelsPanel({
               className={section === "generation" ? "model-tab-selected" : "model-tab"}
               onClick={() => setSection("generation")}
             >
-              {t("generationModels")}
+              {t(nativePanel ? "ollama" : "generationModels")}
             </button>
             <button
               type="button"
@@ -182,7 +197,7 @@ export function ModelsPanel({
             </button>
           </div>
 
-          {section === "generation" ? (
+          {section === "native" ? nativePanel : section === "generation" ? (
             <div className="model-library-section">
               {!system?.ollamaInstalled && (
                 <div className="notice-card">

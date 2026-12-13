@@ -1,5 +1,6 @@
 mod commands;
 mod hardware;
+mod native_models;
 mod settings;
 
 use std::collections::HashMap;
@@ -22,6 +23,10 @@ pub(crate) struct AppState {
     download_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     /// One reusable embedding provider per process; never downloads weights.
     embedding_runtime: Arc<EmbeddingRuntime>,
+    setup_model_downloads: AtomicBool,
+    model_manager: OnceLock<
+        Result<rust_rag_model_management::ModelManager, rust_rag_model_management::ModelError>,
+    >,
     native_engine: OnceLock<Result<NativeEngine, rust_rag_providers::LlmError>>,
     /// Hardware-bounded batch size applied to the resident provider.
     embedding_batch_size: Arc<AtomicUsize>,
@@ -65,6 +70,8 @@ impl AppState {
             jobs: Arc::default(),
             download_jobs: Arc::default(),
             embedding_runtime: Arc::new(EmbeddingRuntime::new()),
+            setup_model_downloads: AtomicBool::new(false),
+            model_manager: OnceLock::new(),
             native_engine: OnceLock::new(),
             embedding_batch_size: Arc::new(AtomicUsize::new(embedding_batch_size)),
         }
@@ -101,6 +108,14 @@ pub fn run() -> Result<(), tauri::Error> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            native_models::native_models,
+            native_models::native_model_import,
+            native_models::native_model_download,
+            native_models::native_model_control,
+            native_models::native_model_remove,
+            native_models::native_model_storage,
+            native_models::native_model_add_source,
+            native_models::native_model_setup_online,
             commands::get_settings,
             commands::save_settings,
             commands::remove_api_key,

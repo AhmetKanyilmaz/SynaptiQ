@@ -264,6 +264,7 @@ impl NativeEngine {
 
     pub fn provider(&self, config: NativeModelConfig) -> NativeProvider {
         NativeProvider {
+            resource_guard: None,
             engine: self.clone(),
             model: config
                 .path
@@ -280,6 +281,7 @@ impl NativeEngine {
 
 /// Implements the same streaming interface used by remote and Ollama providers.
 pub struct NativeProvider {
+    resource_guard: Option<Arc<dyn Send + Sync>>,
     engine: NativeEngine,
     config: NativeModelConfig,
     model: String,
@@ -287,7 +289,26 @@ pub struct NativeProvider {
     diagnostics: Option<Arc<dyn Fn(NativeMetrics) + Send + Sync>>,
 }
 
+/// Check the same CPU and OS requirements used by the Windows dispatcher.
+pub fn optimized_cpu_supported() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        cpu::select_optimized(cpu::detect(), false, true)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 impl NativeProvider {
+    /// Retain a host model lease until queued and running work has drained.
+    #[must_use]
+    pub fn with_resource_guard(mut self, guard: impl Send + Sync + 'static) -> Self {
+        self.resource_guard = Some(Arc::new(guard));
+        self
+    }
+
     /// Observe phase transitions on the blocking worker. The callback should return promptly.
     #[must_use]
     pub fn with_status(mut self, observer: impl Fn(NativeStage) + Send + Sync + 'static) -> Self {
@@ -353,6 +374,7 @@ impl LlmProvider for NativeProvider {
         let timed_out = Arc::new(AtomicBool::new(false));
         let (output, mut receiver) = async_mpsc::channel(16);
         let work = Work {
+            _resource_guard: self.resource_guard.clone(),
             config: self.config.clone(),
             request,
             cancel: cancel.clone(),
@@ -410,6 +432,7 @@ enum WorkerOutput {
 }
 
 struct Work {
+    _resource_guard: Option<Arc<dyn Send + Sync>>,
     config: NativeModelConfig,
     request: GenerationRequest,
     cancel: CancellationToken,

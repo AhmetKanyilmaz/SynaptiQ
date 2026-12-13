@@ -671,7 +671,7 @@ pub fn data_volume_space(data_dir: &Path) -> (Option<u64>, Option<u64>) {
     }
 }
 
-fn detect_cpu(system: &System) -> CpuInfo {
+pub(crate) fn detect_cpu(system: &System) -> CpuInfo {
     let brand = system
         .cpus()
         .first()
@@ -689,7 +689,7 @@ fn detect_cpu(system: &System) -> CpuInfo {
     }
 }
 
-fn detect_memory(system: &System) -> MemoryInfo {
+pub(crate) fn detect_memory(system: &System) -> MemoryInfo {
     MemoryInfo {
         total_bytes: Some(system.total_memory()).filter(|bytes| *bytes > 0),
         available_bytes: Some(system.available_memory()).filter(|bytes| *bytes > 0),

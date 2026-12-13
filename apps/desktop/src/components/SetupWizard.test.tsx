@@ -19,6 +19,7 @@ const settings: AppSettings = {
   endpoint: "http://127.0.0.1:11434",
   nativeModelPath: null,
   nativeThreads: null,
+  nativePortableCpu: false,
   nativeThinking: false,
   nativeContextWindow: 4096,
   embeddingModel: "multilingual-e5-small",
@@ -47,9 +48,29 @@ const overview: SystemOverview = {
 };
 
 describe("SetupWizard", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
 
   it("requires a selected GGUF for native setup and keeps it offline", async () => {
+    const installed = {
+      id: "local-qwen",
+      name: "Qwen",
+      architecture: "qwen",
+      bytes: 1024,
+      path: "C:/models/qwen.gguf",
+      state: "installed" as const,
+      external: true,
+      recommended: false,
+    };
+    vi.spyOn(bridge, "nativeModels").mockResolvedValue({
+      storagePath: "C:/data/models",
+      models: [installed],
+      managedBytes: 0,
+      availableDiskBytes: null,
+    });
+    const register = vi.spyOn(bridge, "importNativeModel").mockResolvedValue(installed);
     const select = vi.spyOn(bridge, "selectNativeModel").mockResolvedValue("C:/models/qwen.gguf");
     try {
       const onComplete = vi.fn().mockResolvedValue(undefined);
@@ -59,6 +80,7 @@ describe("SetupWizard", () => {
       expect(onComplete).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Select GGUF file" }));
       await screen.findByText("C:/models/qwen.gguf");
+      expect(register).toHaveBeenCalledWith("C:/models/qwen.gguf");
       fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
       await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
       expect(onComplete.mock.calls[0][0]).toMatchObject({
@@ -93,6 +115,53 @@ describe("SetupWizard", () => {
       offlineMode: true,
     });
     expect(onComplete.mock.calls[0][1]).toBeUndefined();
+  });
+
+  it("enables setup downloads explicitly and restores offline mode when finished", async () => {
+    const available = {
+      id: "catalog-qwen",
+      name: "Qwen",
+      architecture: "qwen3",
+      bytes: 1024,
+      state: "available" as const,
+      external: false,
+      recommended: true,
+    };
+    vi.spyOn(bridge, "nativeModels").mockResolvedValue({
+      storagePath: "C:/data/models",
+      models: [available],
+      managedBytes: 0,
+      availableDiskBytes: null,
+    });
+    const enable = vi.spyOn(bridge, "enableNativeModelSetupDownloads").mockResolvedValue();
+    const download = vi.spyOn(bridge, "downloadNativeModel").mockResolvedValue({
+      ...available,
+      state: "installed",
+      path: "C:/data/models/qwen.gguf",
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const onComplete = vi.fn().mockResolvedValue(undefined);
+    render(<SetupWizard settings={settings} overview={null} busy={false} onComplete={onComplete} />);
+    fireEvent.click(screen.getByRole("button", { name: /Native local/ }));
+    const action = await screen.findByRole("button", { name: "Download" });
+    expect(action).toBeDisabled();
+    expect(enable).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Enable downloads for setup" }));
+    await waitFor(() => expect(action).toBeEnabled());
+    expect(enable).toHaveBeenCalledOnce();
+
+    fireEvent.click(action);
+    expect(download).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    fireEvent.click(action);
+    await screen.findByText("C:/data/models/qwen.gguf");
+    fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+    expect(onComplete.mock.calls[0][0]).toMatchObject({
+      provider: "native",
+      nativeModelPath: "C:/data/models/qwen.gguf",
+      offlineMode: true,
+    });
   });
 
   it("requires explicit consent and an API key before external setup", async () => {

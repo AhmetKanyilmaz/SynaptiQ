@@ -394,7 +394,20 @@ pub async fn save_settings(
     })
     .await
     .map_err(|_| "settings storage worker failed".to_owned())??;
-    *settings_lock(&state)? = settings.clone();
+    {
+        let mut current = settings_lock(&state)?;
+        if settings.setup_completed || settings.offline_mode {
+            state
+                .setup_model_downloads
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if settings.offline_mode
+            && let Some(Ok(manager)) = state.model_manager.get()
+        {
+            manager.set_online(false).map_err(|e| e.code().to_owned())?;
+        }
+        *current = settings.clone();
+    }
     // Apply the persisted profile's embedding batch limit at runtime so the
     // choice survives restarts and takes effect on the next embedding call.
     let profile = settings.performance_profile()?;
@@ -1993,6 +2006,10 @@ fn create_provider(
             settings.custom_performance(),
             settings.native_threads,
         )?;
+        let lease = state
+            .models()?
+            .lease(&path)
+            .map_err(|e| e.code().to_owned())?;
         let mut config = NativeModelConfig::new(path)
             .and_then(|config| config.with_threads(threads))
             .map_err(|error| error.to_string())?
@@ -2007,7 +2024,7 @@ fn create_provider(
             config = config.with_memory_budget(budget);
         }
         let engine = state.native_engine().map_err(|error| error.to_string())?;
-        let provider = engine.provider(config);
+        let provider = engine.provider(config).with_resource_guard(lease);
         return Ok(Box::new(if let Some((app, generation_id)) = events {
             let metrics_app = app.clone();
             let metrics_id = generation_id.clone();

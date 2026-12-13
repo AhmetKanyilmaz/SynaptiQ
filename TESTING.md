@@ -579,3 +579,86 @@ tokens, exposed zero visible tokens, and returned the no-answer error at
 the limit. No models were downloaded. These results
 validate the debug desktop pipeline. CPU prompt evaluation is still slow,
 and the installer has not been rebuilt for this follow-up.
+
+## Phase 11.2 ? Native GGUF management
+
+Run `cargo test --locked --offline -p rust-rag-model-management` for the
+weight-free suite. Local HTTP fixtures exercise progress, interrupted writes,
+a mismatched ETag, a wrong Content-Range, a full 200 restart and pause.
+Only the private test transport accepts plaintext loopback. Staged tiny files
+exercise publication, cancellation, checksum failure, invalid GGUF contents,
+duplicate jobs, disk and byte limits, offline refusal, lease protection,
+relocation detection, reference removal and recommendation limits.
+
+For an existing Qwen3-4B Q4_K_M on Windows, set `RUST_RAG_TEST_GGUF` to its
+absolute path. The following instructions assume the audited worker is already
+staged. They do not fetch weights or start an Ollama service.
+
+```powershell
+cargo test --locked --offline -p rust-rag-model-management -- --include-ignored --nocapture
+$env:RUST_RAG_BENCH_WORKER = (Resolve-Path apps/desktop/src-tauri/native-cpu/rust-rag-cpu-avx2.exe).Path
+$env:RUST_RAG_BENCH_EXPECT_BACKEND = 'avx2'
+$env:RUST_RAG_BENCH_SMOKE = '1'
+cargo run --locked --offline -p rust-rag-providers --features native --example native_cpu_bench -- "$env:RUST_RAG_TEST_GGUF" 4 4 32 32 cancel
+```
+
+Windows validation on 2026-12-13 used the same existing 2,497,280,256-byte
+file for two independent checks. All 14 manager tests passed including real
+reference import. Import and catalog SHA-256 matching took 12,041 ms with
+the development profile optimizing only the sha2 dependency. Unlink left
+the original intact and the inventory reported zero managed weight bytes.
+The separate provider smoke used the staged AVX2 worker. Model load took
+851 ms, prompt processing took 4,232 ms for 31 tokens and first visible
+output arrived at 5,208 ms. The four-token cap produced four chunks in a
+5,670 ms request. Cancellation reached the consumer in under 1 ms and
+the worker in 243 ms. This short smoke checks streaming and limits only.
+
+The provider library suite passed 12 tests with two opt-in cases skipped.
+The desktop Vitest suite passed 26 tests including Turkish selection and
+errors, offline import, opt-in setup, confirmation on retry and progress.
+TypeScript, ESLint, workspace formatting and all-target Clippy for the
+manager, providers and desktop passed. No desktop release or installer was
+built. Desktop UI tests use a mocked bridge. See the subsequent public CDN check below.
+
+### Final 11.2 validation on Windows
+
+The opt-in SDK example below accesses only Qwen3 0.6B Q4_K_M. Use an empty
+local directory outside Git. Only run the two network steps with explicit
+permission. Each invocation is a fresh application process.
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'rust-rag-validation-11-2'
+cargo run --offline --locked -p rust-rag-model-management --example cdn_smoke -- "$root" pause
+cargo run --offline --locked -p rust-rag-model-management --example cdn_smoke -- "$root" resume
+cargo run --offline --locked -p rust-rag-model-management --example cdn_smoke -- "$root" verify
+$env:RUST_RAG_TEST_GGUF = Join-Path $root 'models/native-gguf/qwen3-0-6b.gguf'
+Get-FileHash -Algorithm SHA256 -LiteralPath $env:RUST_RAG_TEST_GGUF
+```
+
+Cargo offline mode applies to dependency resolution. Only pause/resume grant
+the manager network permission. Verify reads the installed file locally.
+Use the AVX2 smoke command above with this new path for offline generation.
+
+On 2026-12-13 all five pinned revisions, filenames, lengths and SHA-256 values
+matched publisher LFS metadata. The actual 0.6B redirect required adding
+the exact host `us.aws.cdn.hf.co` to the curated allowlist. The first process
+paused at 9,064,703 bytes (5,297,027 B/s, ETA 90 s). The second reported
+Paused and resumed at that exact offset with a validated 206 response.
+At 401,819,487 bytes the speed was 6,058,306 B/s and ETA 14 s. Completion
+reported 484,220,320 bytes, 5,765,924 B/s and ETA zero. Both the manager
+and PowerShell matched SHA-256
+`9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14`.
+A third process found Installed offline. GGUF v3 reported qwen3, type 15,
+311 tensors and a 32,768-token context. Both Bartowski entries use 32,768
+and the three Qwen entries use 40,960.
+
+Offline AVX2 smoke with four threads and context 4,096 loaded in 808 ms,
+evaluated 31 prompt tokens in 251 ms and streamed four chunks at the
+four-token limit. First visible output arrived at 1,157 ms and total time
+was 1,324 ms. Cancellation reached the consumer in under 1 ms and the worker
+in 90 ms. Peak working set was 926,478,336 bytes. The final weight-free
+manager suite passed 15 tests including exclusive publication, simulated
+interruption before inventory commit and independent store lock contention.
+Provider tests passed 12 with two optional cases ignored. Desktop tests
+passed 26. The process restart used the Rust SDK example, not an installed
+Tauri window. Physical exFAT testing and installed GUI restart remain open.

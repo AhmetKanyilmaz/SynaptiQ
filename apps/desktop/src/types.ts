@@ -109,6 +109,45 @@ export type LocalModelInfo = {
   };
 };
 
+export type NativeModel = {
+  id: string;
+  name: string;
+  architecture: string;
+  parameters?: number | null;
+  quantization?: string | null;
+  bytes: number;
+  path?: string | null;
+  state: "available" | "installed" | "missing" | "paused";
+  external: boolean;
+  recommended: boolean;
+  repository?: string | null;
+  license?: string | null;
+  estimatedRamBytes?: number | null;
+  estimatedVramBytes?: number | null;
+};
+
+export type NativeModelLibrary = {
+  storagePath: string;
+  models: NativeModel[];
+  managedBytes: number;
+  availableDiskBytes: number | null;
+};
+
+export type NativeModelProgress = {
+  id: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number | null;
+  etaSeconds: number | null;
+};
+
+export type NativeModelSource = {
+  name: string;
+  url: string;
+  bytes: number;
+  sha256: string;
+};
+
 export type SystemOverview = {
   totalMemoryBytes: number;
   availableMemoryBytes: number;

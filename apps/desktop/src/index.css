@@ -1569,6 +1569,89 @@ progress {
   gap: 13px;
 }
 
+.native-library-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.native-library h2,
+.native-library h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.native-storage-card {
+  padding: 12px;
+}
+
+.native-storage-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.native-model-path {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.native-model-details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 8px;
+  margin: 7px 0;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.native-model-details dd {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.native-download-progress {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  color: var(--text-secondary);
+}
+
+.native-download-progress progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.native-source summary {
+  cursor: pointer;
+}
+
+.native-source form,
+.native-setup-models > .native-library {
+  margin-top: 12px;
+}
+
+.native-source form > button {
+  margin-top: 10px;
+}
+
+@media (max-width: 600px) {
+  .native-model-card {
+    flex-wrap: wrap;
+  }
+
+  .native-model-card .model-card-main {
+    min-width: 55%;
+  }
+}
+
 .model-library-section .notice-card,
 .model-library-section .model-subtabs,
 .model-library-section .model-list {

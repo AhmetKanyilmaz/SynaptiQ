@@ -116,9 +116,18 @@ its own native toolchain and equivalent build flags.
 
 Each installer carries `THIRD-PARTY-NATIVE.txt` and uses the existing
 platform runtime checks. The Windows audit also checks the packaged notice
-and rejects shared llama.cpp/GGML dependencies. End users select an existing
-GGUF file in the app. Model weights have their own license and provenance,
+and rejects shared llama.cpp/GGML dependencies. Users can reference an existing
+GGUF or explicitly download one from Models or the setup wizard. Model weights have their own license and provenance,
 independent of the inference engine. No model files are supplied in a bundle.
+
+Before shipping catalog changes, compare each revision, filename, size and
+SHA-256 with the publisher's LFS record. Confirm the base model license
+(Apache-2.0 for these Qwen3 entries) and the conversion source. No weight,
+partial file, inventory or private source URL belongs in release assets.
+Verify file locking and exclusive same-directory publication on the target
+volume. Windows uses a no-replace move and does not require hard links. Include a clean-profile offline import and a consent-gated download
+in installer acceptance. The Rust manager adds `fs2` 0.4.3 (MIT OR Apache-2.0)
+for file locks and disk space. It requires no external downloader or service.
 
 The Windows bundle includes `rust-rag-cpu-avx2.exe` alongside the portable
 desktop binary. `.github/scripts/stage-native-cpu.ps1` builds just the worker

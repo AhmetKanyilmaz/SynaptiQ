@@ -95,7 +95,7 @@ toolchain used for validation is Rust 1.100.1.
 | Unicode boundaries | `unicode-segmentation` 1.13.x (MIT OR Apache-2.0; Rust 1.85) | Unicode word-boundary iteration, including Turkish and combining marks, with valid UTF-8 offsets. |
 | File hash | `sha2` 0.10.x (MIT OR Apache-2.0) | Pure-Rust SHA-256 for stable document identity and duplicate detection. |
 | Restored entity IDs | `uuid` 1.x (MIT OR Apache-2.0) | Generates fresh conversation and message IDs on restore so imported records cannot collide with local IDs. |
-| HTTP client | `reqwest` 0.13.5 (MIT OR Apache-2.0) | Blocking + async rustls clients. Blocking HTTP is used only by explicit embedding-model downloads; async HTTP is used only for the selected LLM provider. Embedding inference and local index/search do not use HTTP. |
+| HTTP client | `reqwest` 0.13.5 (MIT OR Apache-2.0) | Blocking + async rustls clients. Blocking HTTP is used only by explicit embedding and GGUF downloads; async HTTP is used only for the selected LLM provider. Embedding inference and local index/search do not use HTTP. |
 | HTTP server | Axum | Not needed for the current CLI. Reassess if a local service boundary is required by the desktop UI. |
 | Serialization | Serde 1.x + `serde_json` 1.x | Used for explicit provider request/response payloads, untrusted evidence encoding, and JSON CLI answers; internal storage types are not serialized into the database. |
 | Local metadata, vectors, and lexical index | `rusqlite` 0.32.1 (MIT) with bundled SQLite/FTS5 | One local database avoids a separate service and keeps metadata, float32 vectors, and BM25 text search together. Bundled SQLite and ONNX Runtime require native build support, but avoid runtime system-SQLite installation. |
@@ -187,6 +187,51 @@ toolchain used for validation is Rust 1.100.1.
 
 ## Desktop setup and model management
 
+### Native model library
+
+`rust-rag-model-management` has no Tauri or inference dependency. A host
+opens a `ModelManager` with separate inventory and weight directories. Each
+instance starts offline. `ModelOptions` bounds concurrent jobs, asset bytes
+and total managed bytes. The host chooses disabled, catalog-only or custom
+HTTPS access and can inject the disk capacity probe. Run blocking operations
+on a worker. Progress callbacks receive byte counts, speed and ETA. The
+desktop permits one transfer at a time with limits of 32 GiB per asset and
+64 GiB in total. No lookup, import, inference or startup operation downloads
+weights. Setup requires enabling access and confirming each transfer. Returning
+offline pauses jobs. Resume and retry require another explicit confirmation.
+
+Catalog records use Hugging Face revisions and LFS SHA-256 values. The 0.6B
+and 1.7B Q4_K_M conversions come from Bartowski. Qwen publishes the 4B, 8B
+and 14B files. Custom sources require a direct public HTTPS address without
+credentials or query, a byte count and a trusted SHA-256. Their redirects
+must stay on the same origin. Catalog redirects also permit specific Hugging
+Face CDN hosts. The transfer client bypasses proxies and checks resolved
+addresses. Credentials and prompts are never attached to model requests.
+
+The inventory and managed subdirectory have exclusive OS locks. Only internal
+IDs form filenames. A partial file and its source identity and strong ETag
+survive interruption. An exact 206 range and matching validator permit append.
+A 200 restarts from zero. Before publication the manager checks length, hash,
+GGUF metadata and tensor bounds. An exclusive same-directory move publishes
+verified bytes before atomic inventory replacement. On Windows this uses
+MoveFileEx without replacement or copying. On supported Unix systems the
+manager uses an exclusive rename, with a hard-link fallback where necessary.
+If neither primitive works, the partial remains available. After a crash
+between publication and inventory commit, the manager checks the transfer
+record, length and SHA-256 before recovering the file for explicit resume.
+A storage change requires removing managed weights and cancelling partials
+first. Logical usage includes partials and excludes external references.
+Import validates a local file in place. A matching catalog size triggers a
+digest comparison for deduplication. Unlinking a reference preserves the file.
+Hosts should pass a `ModelLease` to `NativeProvider::with_resource_guard` so
+queued and active work retain deletion protection through cancellation.
+
+Recommendations use available memory, remaining disk space, CPU dispatch,
+logical cores and the configured context. The estimate adds FP16 key/value
+storage for eight 128-wide KV heads per layer and a 512 MiB allowance to
+weight bytes. VRAM is indicative only. GPU execution remains unavailable.
+Structural checks do not establish model quality or complete llama.cpp support.
+
 ### Native GGUF inference
 
 The provider crate's optional `native` feature exposes `NativeEngine`,
@@ -255,7 +300,7 @@ and UniFFI/C ABI bindings are planned in ROADMAP.md.
   service reachability, and installed model sizes/quantization are queried
   locally. Installed model metadata comes from Ollama `/api/tags`; displayed
   Qwen3 resource requirements are estimates, not measured guarantees.
-- Model management only accepts a loopback Ollama endpoint and never launches
+- Ollama management only accepts a loopback Ollama endpoint and never launches
   an installer. Each download requires online mode plus an explicit UI
   confirmation. Ollama owns resumability for its pull endpoint. Embedding
   assets use pinned HTTPS revisions, report per-asset progress, retain partial

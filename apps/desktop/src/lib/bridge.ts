@@ -18,6 +18,10 @@ import type {
   IndexedDocument,
   LocalModelInfo,
   ModelDownloadEvent,
+  NativeModel,
+  NativeModelLibrary,
+  NativeModelProgress,
+  NativeModelSource,
   PerformanceProfile,
   ProviderStatus,
   SettingsResponse,
@@ -387,6 +391,66 @@ export const bridge = {
       filters: [{ name: "GGUF", extensions: ["gguf"] }],
     });
     return typeof file === "string" ? file : null;
+  },
+
+  async nativeModels(): Promise<NativeModelLibrary> {
+    requireTauri();
+    return invoke("native_models");
+  },
+
+  async importNativeModel(path: string): Promise<NativeModel> {
+    requireTauri();
+    return invoke("native_model_import", { path });
+  },
+
+  async enableNativeModelSetupDownloads(): Promise<void> {
+    requireTauri();
+    return invoke("native_model_setup_online");
+  },
+
+  async downloadNativeModel(
+    id: string,
+    consent: boolean,
+    onProgress: (progress: NativeModelProgress) => void,
+  ): Promise<NativeModel> {
+    requireTauri();
+    const unlisten = await listen<NativeModelProgress>(
+      "rust-rag://native-model-progress",
+      ({ payload }) => {
+        if (payload.id === id) onProgress(payload);
+      },
+    );
+    try {
+      return await invoke("native_model_download", { id, consent });
+    } finally {
+      unlisten();
+    }
+  },
+
+  async controlNativeModel(id: string, action: "pause" | "cancel"): Promise<void> {
+    requireTauri();
+    return invoke("native_model_control", { id, action });
+  },
+
+  async removeNativeModel(id: string): Promise<void> {
+    requireTauri();
+    return invoke("native_model_remove", { id });
+  },
+
+  async setNativeModelStorage(path: string): Promise<void> {
+    requireTauri();
+    return invoke("native_model_storage", { path });
+  },
+
+  async addNativeModelSource(source: NativeModelSource): Promise<void> {
+    requireTauri();
+    return invoke("native_model_add_source", source);
+  },
+
+  async chooseNativeModelStorage(): Promise<string | null> {
+    requireTauri();
+    const directory = await open({ multiple: false, directory: true });
+    return typeof directory === "string" ? directory : null;
   },
 
   async chooseExportPath(

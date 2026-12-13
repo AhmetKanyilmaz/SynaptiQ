@@ -483,6 +483,7 @@ pub(super) fn serve() -> io::Result<()> {
             }
             let (output, mut receiver) = async_mpsc::channel(16);
             let work = Work {
+                _resource_guard: None,
                 config,
                 request,
                 cancel: CancellationToken::new(),

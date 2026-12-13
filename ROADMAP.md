@@ -398,8 +398,16 @@ work on Windows. The native engine still requires its own installer check.
 
 ### 11.2 — Explicit local model management
 
-- [ ] Add an optional model catalog, user-approved downloads, published hashes,
-  resumable transfers, storage limits, license display and offline import.
+- [x] Add the independent Rust model manager, five revision-pinned Qwen3
+  Q4_K_M entries, license display, host budgets and CPU recommendations.
+- [x] Integrate explicit downloads, validated resume, SHA-256 and GGUF checks,
+  reference imports, selection and storage controls into Models and setup.
+- [x] Validate the 0.6B public CDN download, process restart, exact byte
+  resume, SHA-256, GGUF metadata and offline AVX2 inference on Windows.
+- [x] Remove the Windows hard-link requirement. Test collision protection,
+  exclusive storage locking and recovery between file and inventory commits.
+- [ ] Repeat restart/resume through the installed desktop UI and verify
+  removable-volume behavior on a physical exFAT device.
 
 ### 11.3 — Hardware acceleration and portability
 

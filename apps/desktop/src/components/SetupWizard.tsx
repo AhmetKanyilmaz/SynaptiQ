@@ -2,8 +2,10 @@ import { useState } from "react";
 import { Cpu, ShieldCheck, Wifi, WifiOff } from "lucide-react";
 
 import { bridge } from "../lib/bridge";
-import { providerLabel, translate } from "../lib/i18n";
+import { nativeModelError, providerLabel, translate } from "../lib/i18n";
+import { useNativeModels } from "../lib/useNativeModels";
 import type { AppSettings, ProviderId, SystemOverview } from "../types";
+import { NativeModelsPanel } from "./NativeModelsPanel";
 
 type Props = {
   settings: AppSettings;
@@ -39,6 +41,12 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
   const [apiKey, setApiKey] = useState("");
   const [remoteConfirmed, setRemoteConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [setupOnline, setSetupOnline] = useState(false);
+  const [returnOffline, setReturnOffline] = useState(true);
+  const [enablingDownloads, setEnablingDownloads] = useState(false);
+  const nativeModels = useNativeModels(mode === "native");
+  const nativeOnline = setupOnline || !settings.offlineMode;
+  const nativeBusy = nativeModels.busy || nativeModels.download !== null || enablingDownloads;
   const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
 
   const complete = async () => {
@@ -65,7 +73,7 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
             setupCompleted: true,
             provider: mode === "native" ? "native" : "ollama",
             nativeModelPath: nativePath,
-            offlineMode: true,
+            offlineMode: mode === "local" || !nativeOnline || returnOffline,
           }
         : {
             ...settings,
@@ -83,13 +91,16 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
     }
   };
 
-  const selectModel = async () => {
+  const enableDownloads = async () => {
     setError(null);
+    setEnablingDownloads(true);
     try {
-      const file = await bridge.selectNativeModel();
-      if (file) setNativePath(file);
+      await bridge.enableNativeModelSetupDownloads();
+      setSetupOnline(true);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("setupError"));
+      setError(nativeModelError(reason, locale));
+    } finally {
+      setEnablingDownloads(false);
     }
   };
 
@@ -125,6 +136,7 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
           <button
             type="button"
             className={`setup-option ${mode === "native" ? "setup-option-selected" : ""}`}
+            disabled={nativeBusy}
             onClick={() => setMode("native")}
             aria-pressed={mode === "native"}
           >
@@ -137,6 +149,7 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
           <button
             type="button"
             className={`setup-option ${mode === "local" ? "setup-option-selected" : ""}`}
+            disabled={nativeBusy}
             onClick={() => setMode("local")}
             aria-pressed={mode === "local"}
           >
@@ -149,6 +162,7 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
           <button
             type="button"
             className={`setup-option ${mode === "remote" ? "setup-option-selected" : ""}`}
+            disabled={nativeBusy}
             onClick={() => setMode("remote")}
             aria-pressed={mode === "remote"}
           >
@@ -161,12 +175,35 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
         </div>
 
         {mode === "native" && (
-          <div className="field">
-            <button type="button" className="secondary-button" onClick={() => void selectModel()}>
-              {t("selectGguf")}
-            </button>
-            {nativePath && <small>{nativePath}</small>}
-          </div>
+          <section className="native-setup-models">
+            {nativeOnline ? (
+              <label className="switch-row">
+                <input
+                  type="checkbox"
+                  checked={returnOffline}
+                  onChange={(event) => setReturnOffline(event.target.checked)}
+                />
+                <span>{t("nativeSetupReturnOffline")}</span>
+              </label>
+            ) : (
+              <button type="button" className="secondary-button" disabled={nativeBusy}
+                onClick={() => void enableDownloads()}>
+                {t("nativeSetupEnableDownloads")}
+              </button>
+            )}
+            <NativeModelsPanel
+              controller={nativeModels}
+              locale={locale}
+              offline={!nativeOnline}
+              selectedPath={nativePath}
+              onSelect={(path) => {
+                setNativePath(path);
+                setError(null);
+              }}
+              setup
+            />
+            {nativePath && <p className="model-estimate-note native-model-path">{nativePath}</p>}
+          </section>
         )}
 
         <section className="setup-status-card" aria-label={t("setupHardware")}>
@@ -255,7 +292,7 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
         <button
           type="button"
           className="primary-button setup-submit"
-          disabled={busy}
+          disabled={busy || nativeBusy}
           onClick={() => void complete()}
         >
           {busy ? t("saving") : t("setupFinish")}

@@ -4,6 +4,7 @@ members = [
     "crates/ingestion",
     "crates/retrieval",
     "crates/providers",
+    "crates/model-management",
     "crates/application",
     "crates/cli",
     "apps/desktop/src-tauri",
@@ -21,3 +22,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Stream multi-GiB GGUF checksums without paying debug SHA-256 costs.
+[profile.dev.package.sha2]
+opt-level = 3

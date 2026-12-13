@@ -24,12 +24,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { DocumentsPanel } from "./components/DocumentsPanel";
 import { MarkdownAnswer } from "./components/MarkdownAnswer";
 import { ModelsPanel } from "./components/ModelsPanel";
+import { NativeModelsPanel } from "./components/NativeModelsPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SetupWizard } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { SourcePanel } from "./components/SourcePanel";
 import { bridge, isBrowserPreview } from "./lib/bridge";
 import { providerLabel, translate } from "./lib/i18n";
+import { useNativeModels } from "./lib/useNativeModels";
 import type {
   AppSettings,
   ChatEvent,
@@ -110,6 +112,9 @@ export default function App() {
   const [modelDownload, setModelDownload] =
     useState<ModelDownloadEvent | null>(null);
   const [page, setPage] = useState<Page>("chat");
+  const nativeModels = useNativeModels(
+    page === "models" && settings.setupCompleted && !isBrowserPreview,
+  );
   const [collapsed, setCollapsed] = useState(false);
   const [dark, setDark] = useState(true);
   const [chats, setChats] = useState<Conversation[]>([]);
@@ -1455,6 +1460,17 @@ export default function App() {
               localModels={localModels}
               download={modelDownload}
               previewMode={isBrowserPreview}
+              nativePanel={
+                <NativeModelsPanel
+                  controller={nativeModels}
+                  locale={settings.locale}
+                  offline={settings.offlineMode}
+                  selectedPath={settings.provider === "native" ? settings.nativeModelPath : null}
+                  onSelect={(path) =>
+                    saveSettings({ ...settings, provider: "native", nativeModelPath: path })
+                  }
+                />
+              }
               onDownload={(modelId, kind) =>
                 void startModelDownload(modelId, kind)
               }
