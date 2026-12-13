@@ -411,9 +411,31 @@ work on Windows. The native engine still requires its own installer check.
 
 ### 11.3 — Hardware acceleration and portability
 
-- [ ] Verify CPU compatibility and performance on x64 and ARM64. Introduce
-  separately built CUDA, Vulkan and Metal backends, measure memory and install
-  footprint, and keep CPU-only builds independent of GPU SDKs.
+#### 11.3.1 NVIDIA CUDA on Windows x64
+
+- [x] Isolate CUDA inference, add device and memory checks, explicit fallback
+  diagnostics, localized backend selection and a repeatable benchmark matrix.
+- [x] Add hash-pinned CUDA staging and payload checks to the single NSIS job.
+- [x] Verify offline GTX 1650 inference, Turkish streaming, cancellation,
+  thinking limits, full and partial offload with both local Qwen3 models,
+  and the SM 7.5 NSIS payload size in a controlled packaging fixture.
+- [ ] Validate multi-architecture CI, setup size and clean machines with and
+  without a compatible NVIDIA driver before shipping.
+
+#### Future inference work
+
+- [ ] Evaluate optional GPU runtime packages with explicit consent, signed
+  manifests, integrity checks and offline CPU operation.
+- [ ] Extend the 11.1.2 adaptive weight repacking study to hybrid workloads,
+  using available RAM and the selected performance profile.
+- [ ] Dispatch compatible optimized CPU kernels for layers left on the host
+  during partial CUDA offload.
+- [ ] Compare LM Studio under controlled settings with the same GGUF,
+  prompt, generation budget, sampling, residency and timing boundaries.
+- [ ] Profile and reduce warm time to first visible token, measuring
+  context creation, prompt evaluation and streaming separately.
+
+Later work includes ARM64 CPU validation and separate Vulkan and Metal backends.
 
 ### 11.4 — Stable Rust SDK
 

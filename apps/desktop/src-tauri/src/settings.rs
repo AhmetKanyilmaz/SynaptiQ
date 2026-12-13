@@ -25,6 +25,8 @@ pub struct DesktopSettings {
     pub native_model_path: Option<PathBuf>,
     pub native_threads: Option<usize>,
     pub native_portable_cpu: bool,
+    pub native_backend: rust_rag_providers::native::ExecutionBackend,
+    pub native_gpu_layers: Option<u32>,
     pub native_thinking: bool,
     pub native_context_window: usize,
     pub embedding_model: String,
@@ -53,6 +55,8 @@ impl Default for DesktopSettings {
             native_model_path: None,
             native_threads: None,
             native_portable_cpu: false,
+            native_backend: Default::default(),
+            native_gpu_layers: None,
             native_thinking: false,
             native_context_window: DEFAULT_CONTEXT_WINDOW,
             embedding_model: "multilingual-e5-small".to_owned(),
@@ -129,6 +133,12 @@ impl DesktopSettings {
             }
         } else {
             validate_endpoint(&self.endpoint)?;
+        }
+        if self
+            .native_gpu_layers
+            .is_some_and(|v| !(1..=1024).contains(&v))
+        {
+            return Err("native GPU layers must be between 1 and 1024".into());
         }
         if self
             .native_threads
@@ -284,6 +294,14 @@ mod tests {
         assert!(settings.validate().is_ok());
         assert!(settings.provider_kind().unwrap().is_local());
         assert_eq!(settings.native_context_window, 4_096);
+        settings.native_backend = rust_rag_providers::native::ExecutionBackend::Cuda;
+        settings.native_gpu_layers = Some(18);
+        assert!(settings.validate().is_ok());
+        for layers in [0, 1025] {
+            settings.native_gpu_layers = Some(layers);
+            assert!(settings.validate().is_err());
+        }
+        settings.native_gpu_layers = None;
         settings.native_threads = Some(0);
         assert!(settings.validate().is_err());
     }

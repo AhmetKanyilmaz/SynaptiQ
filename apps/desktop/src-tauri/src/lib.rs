@@ -41,10 +41,11 @@ impl AppState {
                 if let Ok(executable) = std::env::current_exe()
                     && let Some(directory) = executable.parent()
                 {
-                    return NativeEngine::with_windows_cpu_worker(
+                    return NativeEngine::with_windows_workers(
                         idle,
                         Default::default(),
                         directory.join("rust-rag-cpu-avx2.exe"),
+                        directory.join("rust-rag-cuda.exe"),
                     );
                 }
                 NativeEngine::new(idle)

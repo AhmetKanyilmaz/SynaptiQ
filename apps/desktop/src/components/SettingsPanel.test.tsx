@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { SettingsPanel } from "./SettingsPanel";
-import type { AppSettings } from "../types";
+import type { AppSettings, NativeMetrics } from "../types";
 
 const settings: AppSettings = {
   locale: "en",
@@ -27,11 +27,12 @@ const settings: AppSettings = {
   customGpuLayers: null,
 };
 
-function renderSettings(current: AppSettings, saveError = "") {
+function renderSettings(current: AppSettings, saveError = "", nativeMetrics?: NativeMetrics) {
     const onChange = vi.fn();
     render(
       <SettingsPanel
         settings={current}
+        nativeMetrics={nativeMetrics}
         settingsResponse={null}
         models={[]}
         providerStatus={null}
@@ -62,9 +63,32 @@ describe("SettingsPanel", () => {
 
   it("lets a native user force the portable CPU backend", () => {
     const onChange = renderSettings({ ...settings, provider: "native" });
-    const portable = screen.getByRole("checkbox", { name: "Use portable CPU backend" });
-    expect(portable).not.toBeChecked();
-    fireEvent.click(portable);
+    const backend = screen.getByRole("combobox", { name: "Execution backend" });
+    expect(backend).toHaveValue("automatic");
+    fireEvent.change(backend, { target: { value: "portable" } });
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ nativePortableCpu: true }));
+  });
+
+  it("explains the last fallback and offers CUDA in Turkish", () => {
+    const change = renderSettings({ ...settings, provider: "native", locale: "tr" }, "", {
+      cpuBackend: "avx2", fallbackReasons: ["vram"], modelLoadMs: null,
+      firstVisibleTokenMs: 487, promptTokensPerSecond: 32, tokensPerSecond: 7,
+    });
+    expect(screen.getByText(/GPU belleği yetersiz/)).toBeInTheDocument();
+    const backend = screen.getByRole("combobox", { name: /motoru/ });
+    fireEvent.change(backend, { target: { value: "cuda" } });
+    expect(change).toHaveBeenCalledWith(expect.objectContaining({ nativeBackend: "cuda", nativePortableCpu: false }));
+  });
+
+  it("displays layer placement and used/free memory for the measured backend", () => {
+    renderSettings({ ...settings, provider: "native" }, "", {
+      cpuBackend: "cuda", fallbackReasons: [], modelLoadMs: 645, firstVisibleTokenMs: 843,
+      promptTokensPerSecond: 215, tokensPerSecond: 36,
+      gpu: { name: "Test GPU", driver: "572.61", computeCapability: "7.5",
+        availableBytes: 1024 ** 3, usedBytes: 3 * 1024 ** 3, offloadedLayers: 18, totalLayers: 37 },
+    });
+    expect(screen.getByText(/Test GPU/)).toHaveTextContent("18/37");
+    expect(screen.getByText(/Test GPU/)).toHaveTextContent("3072 / 1024 MiB");
+    expect(screen.getByText(/843 ms/)).toBeInTheDocument();
   });
 });

@@ -8,6 +8,24 @@ export type ProviderId =
   | "anthropic"
   | "openai-compatible";
 
+export type NativeMetrics = {
+  cpuBackend: "portable" | "avx2" | "cuda";
+  fallbackReasons: string[];
+  modelLoadMs: number | null;
+  promptTokensPerSecond: number | null;
+  tokensPerSecond: number | null;
+  firstVisibleTokenMs: number | null;
+  gpu?: {
+    name: string;
+    driver: string;
+    computeCapability: string;
+    offloadedLayers: number;
+    totalLayers: number;
+    availableBytes: number;
+    usedBytes: number;
+  } | null;
+};
+
 export type AppSettings = {
   locale: "en" | "tr";
   setupCompleted: boolean;
@@ -17,6 +35,8 @@ export type AppSettings = {
   nativeModelPath: string | null;
   nativeThreads: number | null;
   nativePortableCpu?: boolean;
+  nativeBackend?: "automatic" | "portable" | "avx2" | "cuda";
+  nativeGpuLayers?: number | null;
   nativeThinking: boolean;
   nativeContextWindow: number;
   embeddingModel: string;

@@ -18,6 +18,7 @@ import type {
   IndexedDocument,
   LocalModelInfo,
   ModelDownloadEvent,
+  NativeMetrics,
   NativeModel,
   NativeModelLibrary,
   NativeModelProgress,
@@ -391,6 +392,12 @@ export const bridge = {
       filters: [{ name: "GGUF", extensions: ["gguf"] }],
     });
     return typeof file === "string" ? file : null;
+  },
+
+  async nativeDiagnostics(callback: (metrics: NativeMetrics) => void) {
+    return listen<{ inference?: NativeMetrics }>("rust-rag://native-diagnostics", ({ payload }) => {
+      if (payload.inference) callback(payload.inference);
+    });
   },
 
   async nativeModels(): Promise<NativeModelLibrary> {

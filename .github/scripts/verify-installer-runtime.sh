@@ -223,6 +223,22 @@ verify_windows_payload() {
         fail "Unexpected native DLL payload:"$'\n'"$unexpected"
     fi
     binaries=("$exe" "$worker")
+    local cuda_worker="$install_root/rust-rag-cuda.exe"
+    local cuda_stage=apps/desktop/src-tauri/native-cuda
+    local asset
+    unexpected="$(find "$install_root" -type f \( -iname 'nv*.dll' -o -iname 'cu*.dll' -o -iname nvcc.exe \) \
+        ! -path "$install_root/cudart64_12.dll" ! -path "$install_root/cublas64_12.dll" ! -path "$install_root/cublasLt64_12.dll" -print)"
+    if [ -n "$unexpected" ]; then
+        fail "Unexpected NVIDIA payload:"$'\n'"$unexpected"
+    fi
+    if [ "${RUST_RAG_REQUIRE_CUDA:-0}" = 1 ] || [ -f "$cuda_worker" ] || [ -f "$install_root/cudart64_12.dll" ]; then
+        for asset in rust-rag-cuda.exe cudart64_12.dll cublas64_12.dll cublasLt64_12.dll NVIDIA-CUDA-LICENSE.txt NVIDIA-CUBLAS-LICENSE.txt; do
+            if [ ! -s "$cuda_stage/$asset" ] || ! cmp -s "$cuda_stage/$asset" "$install_root/$asset"; then
+                fail "Missing or modified CUDA payload: $asset"
+            fi
+            case "$asset" in *.exe|*.dll) binaries+=("$install_root/$asset") ;; esac
+        done
+    fi
     for staged in "$staged_dir"/*.dll; do
         if [ ! -f "$staged" ]; then
             fail "No staged Microsoft redistributable DLLs were found in $staged_dir."
@@ -242,14 +258,30 @@ verify_windows_payload() {
             continue
         fi
         imports="$(awk '/DLL Name:/ {print tolower($3)}' <<<"$pe" | sort -u)"
-        if [ "$bin" = "$exe" ] || [ "$bin" = "$worker" ]; then
+        if [ "$bin" = "$exe" ] || [ "$bin" = "$worker" ] || [ "$bin" = "$cuda_worker" ]; then
             if [ -z "$imports" ]; then
                 fail "Could not read the import table of ${bin##*/}."
             fi
             info "Imports of packaged ${bin##*/}: $(tr '\n' ' ' <<<"$imports")"
         fi
+        if [ "$bin" = "$cuda_worker" ]; then
+            for dependency in cudart64_12.dll cublas64_12.dll; do
+                grep -Fxq "$dependency" <<<"$imports" || fail "Missing CUDA worker import: $dependency"
+            done
+        elif [ "${bin##*/}" = cublas64_12.dll ]; then
+            grep -Fxq cublaslt64_12.dll <<<"$imports" || fail "Missing cuBLASLt import."
+        fi
         while IFS= read -r dependency; do
             case "$dependency" in
+                cudart64_12.dll | cublas64_12.dll | cublaslt64_12.dll)
+                    case "${bin##*/}" in
+                        rust-rag-cuda.exe | cublas64_12.dll) ;;
+                        *) fail "Unexpected CUDA linkage in ${bin##*/}: $dependency" ;;
+                    esac
+                    ;;
+                nvcuda.dll | nvml.dll | cudart*.dll | cublas*.dll | nvrtc*.dll)
+                    fail "Unexpected NVIDIA runtime dependency $dependency in ${bin##*/}."
+                    ;;
                 onnxruntime.dll)
                     fail "${bin##*/} imports onnxruntime.dll; the prebuilt static archive is expected."
                     ;;
@@ -265,9 +297,10 @@ verify_windows_payload() {
                     ;;
                 '') ;;
                 *)
-                    if [ "$bin" = "$worker" ]; then
-                        fail "The CPU-only worker imports unapproved dependency $dependency."
-                    fi
+                    case "${bin##*/}" in
+                        rust-rag-cpu-avx2.exe | rust-rag-cuda.exe | cudart64_12.dll | cublas64_12.dll | cublasLt64_12.dll)
+                            fail "${bin##*/} imports unapproved dependency $dependency." ;;
+                    esac
                     ;;
             esac
         done <<<"$imports"

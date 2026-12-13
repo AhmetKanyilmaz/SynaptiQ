@@ -1,4 +1,4 @@
-//! Private, versioned stdio transport for the Windows x64 CPU worker.
+//! Private, versioned stdio transport for the Windows x64 inference workers.
 use super::*;
 use super::{cpu, llama::CpuBackend};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,6 +15,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Serialize, Deserialize)]
 enum Request {
     Load(PathBuf),
+    LoadCuda(PathBuf, Option<u32>, usize, String, String),
     Generate {
         request: GenerationRequest,
         threads: usize,
@@ -29,6 +30,7 @@ enum Request {
 enum Reply {
     Ready(u32),
     Loaded(Result<(), Failure>),
+    CudaLoaded(GpuMetrics),
     Stage(NativeStage),
     Progress,
     Text(String),
@@ -113,18 +115,24 @@ fn protocol_preserves_utf8_and_rejects_oversized_frames() {
 pub(super) struct AdaptiveCpu {
     path: PathBuf,
     features: cpu::CpuFeatures,
+    cuda_path: Option<PathBuf>,
 }
 
-pub(super) enum Model {
+pub(super) struct Model {
+    inner: Selected,
+    reasons: Vec<String>,
+}
+enum Selected {
     Portable(<CpuBackend as EngineBackend>::Model),
-    Optimized(Mutex<Process>),
+    Optimized(Box<Mutex<Process>>),
 }
 
 impl AdaptiveCpu {
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf, cuda_path: Option<PathBuf>) -> Self {
         Self {
             path,
             features: cpu::detect(),
+            cuda_path,
         }
     }
 }
@@ -133,37 +141,81 @@ impl EngineBackend for AdaptiveCpu {
     type Model = Model;
 
     fn optimized(&self, work: &Work) -> bool {
-        cpu::select_optimized(self.features, work.config.portable_cpu, self.path.is_file())
+        cpu::select_optimized(
+            self.features,
+            work.config.execution == ExecutionBackend::Portable,
+            self.path.is_file(),
+        )
     }
 
     fn load(&self, path: &Path, cancel: &CancellationToken) -> Result<Model, LlmError> {
-        CpuBackend.load(path, cancel).map(Model::Portable)
+        Ok(Model {
+            inner: Selected::Portable(CpuBackend.load(path, cancel)?),
+            reasons: vec![],
+        })
     }
 
     fn load_for(&self, path: &Path, work: &Work, optimized: bool) -> Result<Model, LlmError> {
-        if optimized {
-            match Process::start(&self.path, work) {
-                Ok(process) => {
-                    process.send(Request::Load(path.to_owned()))?;
-                    return match process.receive(work)? {
-                        Reply::Loaded(result) => result
-                            .map(|()| Model::Optimized(Mutex::new(process)))
-                            .map_err(Into::into),
-                        _ => Err(LlmError::NativeUnavailable),
-                    };
+        let mut reasons = Vec::new();
+        if matches!(
+            work.config.execution,
+            ExecutionBackend::Automatic | ExecutionBackend::Cuda
+        ) {
+            if let Some(cuda_path) = &self.cuda_path {
+                match Process::start_cuda(cuda_path, path, work) {
+                    Ok(process) => {
+                        return Ok(Model {
+                            inner: Selected::Optimized(Box::new(Mutex::new(process))),
+                            reasons,
+                        });
+                    }
+                    Err(reason) => {
+                        work.check_cancel()?;
+                        reasons.push(reason.to_owned());
+                    }
                 }
-                Err(LlmError::NativeUnavailable) => work.check_cancel()?,
-                Err(error) => return Err(error),
+            } else if work.config.execution == ExecutionBackend::Cuda {
+                reasons.push("workerMissing".into());
             }
         }
+        if optimized {
+            let start = || {
+                let process = Process::start(&self.path, work, None)?;
+                process.send(Request::Load(path.to_owned()))?;
+                match process.receive(work)? {
+                    Reply::Loaded(result) => {
+                        result.map_err(LlmError::from)?;
+                        Ok(process)
+                    }
+                    _ => Err(LlmError::NativeUnavailable),
+                }
+            };
+            match start() {
+                Ok(process) => {
+                    return Ok(Model {
+                        inner: Selected::Optimized(Box::new(Mutex::new(process))),
+                        reasons,
+                    });
+                }
+                Err(LlmError::NativeUnavailable) => {
+                    work.check_cancel()?;
+                    reasons.push("avx2".into());
+                }
+                Err(error) => return Err(error),
+            }
+        } else if work.config.execution != ExecutionBackend::Portable {
+            reasons.push("avx2".into());
+        }
         work.memory_pid.store(std::process::id(), Ordering::Relaxed);
-        self.load(path, &work.cancel)
+        let mut model = self.load(path, &work.cancel)?;
+        model.reasons = reasons;
+        Ok(model)
     }
 
     fn reusable(&self, model: &Model) -> bool {
-        match model {
-            Model::Portable(_) => true,
-            Model::Optimized(process) => process.lock().is_ok_and(|mut process| {
+        match &model.inner {
+            Selected::Portable(_) => true,
+            Selected::Optimized(process) => process.lock().is_ok_and(|mut process| {
                 process.alive && matches!(process.child.try_wait(), Ok(None))
             }),
         }
@@ -175,9 +227,10 @@ impl EngineBackend for AdaptiveCpu {
         work: &Work,
         metrics: &mut NativeMetrics,
     ) -> Result<(), LlmError> {
-        match model {
-            Model::Portable(model) => CpuBackend.generate(model, work, metrics),
-            Model::Optimized(process) => {
+        metrics.fallback_reasons.extend_from_slice(&model.reasons);
+        match &model.inner {
+            Selected::Portable(model) => CpuBackend.generate(model, work, metrics),
+            Selected::Optimized(process) => {
                 let mut process = process.lock().map_err(|_| LlmError::NativeUnavailable)?;
                 let result = process.generate(work, metrics);
                 if result.is_err() {
@@ -194,10 +247,45 @@ pub(super) struct Process {
     input: Option<mpsc::SyncSender<Request>>,
     replies: mpsc::Receiver<Reply>,
     alive: bool,
+    gpu: Option<GpuMetrics>,
 }
 
 impl Process {
-    fn start(path: &Path, work: &Work) -> Result<Self, LlmError> {
+    fn start_cuda(worker: &Path, path: &Path, work: &Work) -> Result<Self, &'static str> {
+        let device = cuda::probe(worker, work)?;
+        let layers = work.config.gpu_layers;
+        let context = work.request.settings.context_window;
+        if !cuda::fits(
+            device.free,
+            fs::metadata(path).map_err(|_| "cudaLoad")?.len(),
+            context,
+            layers,
+            false,
+        ) {
+            return Err("vram");
+        }
+        let mut process = Self::start(worker, work, Some(&device.uuid)).map_err(|_| "runtime")?;
+        process
+            .send(Request::LoadCuda(
+                path.into(),
+                layers,
+                context,
+                device.capability,
+                device.driver,
+            ))
+            .map_err(|_| "cudaLoad")?;
+        match process.receive(work).map_err(|_| "cudaLoad")? {
+            Reply::CudaLoaded(info) => {
+                process.gpu = Some(info);
+                Ok(process)
+            }
+            Reply::Loaded(Err(Failure::OutOfMemory)) => Err("vram"),
+            Reply::Loaded(Err(Failure::Unavailable)) => Err("runtime"),
+            _ => Err("cudaLoad"),
+        }
+    }
+
+    fn start(path: &Path, work: &Work, device: Option<&str>) -> Result<Self, LlmError> {
         work.check_cancel()?;
         let parent = path.parent().ok_or(LlmError::NativeUnavailable)?;
         let parent = fs::canonicalize(parent).map_err(|_| LlmError::NativeUnavailable)?;
@@ -206,10 +294,17 @@ impl Process {
             return Err(LlmError::NativeUnavailable);
         }
         validate_local_path(&executable)?;
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command.env_clear();
+        if let Some(uuid) = device {
+            command.env("CUDA_VISIBLE_DEVICES", uuid);
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+        }
+        let child = command
             .current_dir(parent)
             .arg("--stdio-v1")
-            .env_clear()
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -222,6 +317,7 @@ impl Process {
             input: None,
             replies,
             alive: true,
+            gpu: None,
         };
         work.memory_pid.store(process.child.id(), Ordering::Relaxed);
         let mut stdin = process
@@ -292,11 +388,16 @@ impl Process {
 
     fn generate(&mut self, work: &Work, metrics: &mut NativeMetrics) -> Result<(), LlmError> {
         work.memory_pid.store(self.child.id(), Ordering::Relaxed);
-        metrics.cpu_backend = "avx2";
-        metrics.cpu_instruction_sets = cpu::INSTRUCTIONS
-            .iter()
-            .map(|name| (*name).into())
-            .collect();
+        if self.gpu.is_some() {
+            metrics.cpu_backend = "cuda";
+            metrics.gpu = self.gpu.clone();
+        } else {
+            metrics.cpu_backend = "avx2";
+            metrics.cpu_instruction_sets = cpu::INSTRUCTIONS
+                .iter()
+                .map(|name| (*name).into())
+                .collect();
+        }
         let offset = millis(work.submitted);
         (metrics.prompt_batch, metrics.prompt_microbatch) = work
             .config
@@ -320,9 +421,13 @@ impl Process {
                             .first_visible_token_ms
                             .get_or_insert_with(|| millis(work.submitted));
                     }
+                    metrics.streamed |= !text.is_empty();
                     work.write(text)?;
                 }
                 Reply::Done(child, stop_reason, result) => {
+                    if self.gpu.is_some() {
+                        metrics.gpu = child.gpu.or_else(|| self.gpu.clone());
+                    }
                     metrics.context_creation_ms = child.context_creation_ms;
                     metrics.prompt_tokens = child.prompt_tokens;
                     metrics.prompt_evaluation_ms = child.prompt_evaluation_ms;
@@ -412,9 +517,10 @@ fn emit(reply: Reply) -> io::Result<()> {
 }
 
 pub(super) fn serve() -> io::Result<()> {
-    if option_env!("GGML_AVX2") != Some("ON")
-        || option_env!("GGML_CPU_REPACK") != Some("OFF")
-        || !cpu::select_optimized(cpu::detect(), false, true)
+    if !cfg!(feature = "cuda-worker")
+        && (option_env!("GGML_AVX2") != Some("ON")
+            || option_env!("GGML_CPU_REPACK") != Some("OFF")
+            || !cpu::select_optimized(cpu::detect(), false, true))
     {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -440,18 +546,53 @@ pub(super) fn serve() -> io::Result<()> {
             }
         })?;
     emit(Reply::Ready(PROTOCOL))?;
-    let Ok(Request::Load(path)) = input.recv() else {
-        return Err(io::ErrorKind::InvalidData.into());
-    };
-    let model = inspect_model(&path)
-        .and_then(|file| CpuBackend.load(&file.path, &CancellationToken::new()));
-    let model = match model {
-        Ok(model) => {
-            emit(Reply::Loaded(Ok(())))?;
-            model
+    let (path, gpu) = match input.recv() {
+        Ok(Request::Load(path)) if !cfg!(feature = "cuda-worker") => (path, None),
+        Ok(Request::LoadCuda(path, layers, context, capability, driver))
+            if cfg!(feature = "cuda-worker") =>
+        {
+            let Ok(d) = llama::cuda_device() else {
+                return emit(Reply::Loaded(Err(Failure::Unavailable)));
+            };
+            if !cuda::fits(
+                d.memory_free as u64,
+                fs::metadata(&path)?.len(),
+                context,
+                layers,
+                true,
+            ) {
+                return emit(Reply::Loaded(Err(Failure::OutOfMemory)));
+            }
+            let info = GpuMetrics {
+                name: d.description,
+                compute_capability: capability,
+                driver,
+                total_bytes: d.memory_total as u64,
+                available_bytes: d.memory_free as u64,
+                used_bytes: 0,
+                incremental_bytes: 0,
+                offloaded_layers: layers.unwrap_or(i32::MAX as u32),
+                total_layers: 0,
+            };
+            (path, Some(info))
         }
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    let layers = gpu.as_ref().map_or(0, |gpu| gpu.offloaded_layers);
+    let model = match inspect_model(&path)
+        .and_then(|file| llama::load_layers(&file.path, &CancellationToken::new(), layers))
+    {
+        Ok(m) => m,
         Err(error) => return emit(Reply::Loaded(Err(error.into()))),
     };
+    let mut gpu = gpu;
+    if let Some(info) = &mut gpu {
+        info.total_layers = model.n_layer() + 1;
+        info.offloaded_layers = layers.min(info.total_layers);
+        emit(Reply::CudaLoaded(info.clone()))?;
+    } else {
+        emit(Reply::Loaded(Ok(())))?;
+    }
     loop {
         let (request, config) = match input.recv() {
             Ok(Request::Generate {
@@ -471,8 +612,14 @@ pub(super) fn serve() -> io::Result<()> {
             }
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        let mut metrics = NativeMetrics::default();
-        let result = config.and_then(|config| {
+        let mut metrics = NativeMetrics {
+            gpu: gpu.clone(),
+            ..NativeMetrics::default()
+        };
+        let result = config.and_then(|mut config| {
+            if gpu.is_some() {
+                config.execution = ExecutionBackend::Cuda;
+            }
             request.settings.validate()?;
             if request.settings.context_window > 65_536
                 || request.settings.max_output_tokens >= request.settings.context_window

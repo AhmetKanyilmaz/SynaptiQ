@@ -2014,7 +2014,16 @@ fn create_provider(
             .and_then(|config| config.with_threads(threads))
             .map_err(|error| error.to_string())?
             .with_thinking(settings.native_thinking)
-            .with_portable_cpu(settings.native_portable_cpu);
+            .with_execution(
+                if settings.native_portable_cpu {
+                    rust_rag_providers::native::ExecutionBackend::Portable
+                } else {
+                    settings.native_backend
+                },
+                settings
+                    .native_gpu_layers
+                    .or(profile.tuning(settings.custom_performance())?.gpu_layers),
+            );
         if profile == crate::hardware::PerformanceProfile::Performance {
             config = config
                 .with_optimized_prompt_batches(64, 64)

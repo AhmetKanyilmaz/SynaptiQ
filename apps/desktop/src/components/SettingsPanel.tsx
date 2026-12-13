@@ -6,6 +6,7 @@ import { bridge } from "../lib/bridge";
 import { providerLabel, translate } from "../lib/i18n";
 import type {
   AppSettings,
+  NativeMetrics,
   CustomPerformanceTuning,
   EmbeddingModelStatus,
   HardwareRecommendations,
@@ -16,6 +17,7 @@ import type {
 } from "../types";
 
 type Props = {
+  nativeMetrics?: NativeMetrics | null;
   settings: AppSettings;
   settingsResponse: SettingsResponse | null;
   models: EmbeddingModelStatus[];
@@ -47,6 +49,7 @@ const providers: ProviderId[] = [
 ];
 
 export function SettingsPanel({
+  nativeMetrics,
   settings,
   settingsResponse,
   models,
@@ -169,11 +172,24 @@ export function SettingsPanel({
                   />
                 </label>
                 <label className="field">
-                  <span>{t("nativePortableCpu")}</span>
-                  <input type="checkbox" checked={settings.nativePortableCpu ?? false}
-                    onChange={(event) => update("nativePortableCpu", event.target.checked)}
-                  />
+                  <span>{t("executionBackend")}</span>
+                  <select value={settings.nativePortableCpu ? "portable" : settings.nativeBackend ?? "automatic"}
+                    onChange={(event) => onChange({ ...settings, nativeBackend: event.target.value as AppSettings["nativeBackend"],
+                      nativePortableCpu: event.target.value === "portable" })}>
+                    <option value="automatic">{t("backendAuto")}</option>
+                    <option value="portable">{t("backendPortable")}</option>
+                    <option value="avx2">CPU AVX2</option>
+                    <option value="cuda">NVIDIA CUDA</option>
+                  </select>
                 </label>
+                {!settings.nativePortableCpu && !["portable", "avx2"].includes(settings.nativeBackend ?? "") && (
+                  <label className="field">
+                    <span>{t("nativeLayers")}</span>
+                    <input type="number" min={1} max={1024} value={settings.nativeGpuLayers ?? ""}
+                      onChange={(event) => update("nativeGpuLayers", event.target.value ? Number(event.target.value) : null)} />
+                  </label>
+                )}
+                {nativeMetrics && <InferenceReport metrics={nativeMetrics} locale={settings.locale} />}
                 <label className="field">
                   <span>{t("nativeThinking")}</span>
                   <input type="checkbox" checked={settings.nativeThinking}
@@ -413,4 +429,27 @@ function endpointIsRemote(endpoint: string): boolean {
   } catch {
     return true;
   }
+}
+
+function InferenceReport({ metrics: m, locale }: { metrics: NativeMetrics; locale: AppSettings["locale"] }) {
+  const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
+  const speed = (n: number | null) => n == null ? "?" : n.toFixed(2);
+  const gpu = m.gpu;
+  const reasons: Record<string, Parameters<typeof translate>[1]> = {
+    driver: "fallbackDriver", gpuMissing: "fallbackGpu", gpuUnsupported: "fallbackCapability",
+    runtime: "fallbackRuntime", vram: "fallbackVram", cudaLoad: "fallbackLoad",
+    cudaExecution: "fallbackExecution", workerMissing: "fallbackWorker", avx2: "fallbackAvx",
+  };
+  return (
+    <section className="field field-wide" aria-label={t("lastInference")}>
+      <strong>
+        {t("lastInference")} · {m.cpuBackend === "cuda" ? "NVIDIA CUDA" : m.cpuBackend === "avx2" ? "CPU AVX2" : t("backendPortable")}
+      </strong>
+      {gpu && <small>{gpu.name} · SM {gpu.computeCapability} · {gpu.driver} · {t("customGpuLayers")} {gpu.offloadedLayers}/{gpu.totalLayers}
+        {" · "}{t("vramUsage")} {Math.round(gpu.usedBytes / 1048576)} / {Math.round(gpu.availableBytes / 1048576)} MiB</small>}
+      <small>{t("inferenceRate")} {speed(m.promptTokensPerSecond)} / {speed(m.tokensPerSecond)} token/s</small>
+      <small>{t("firstVisible")} {m.firstVisibleTokenMs ?? "?"} ms · {t("loadDuration")} {m.modelLoadMs == null ? t("modelReused") : m.modelLoadMs + " ms"}</small>
+      {m.fallbackReasons.map((reason) => <small key={reason}>{t("backendFallback")} · {t(reasons[reason] ?? "fallbackExecution")}</small>)}
+    </section>
+  );
 }

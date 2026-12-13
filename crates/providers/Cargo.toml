@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# Enable only for the standalone Windows worker in a separate Cargo target.
+cuda-worker = ["native", "llama-cpp-2/cuda-no-vmm"]
 native = ["dep:encoding_rs", "dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:sysinfo"]
 
 [dependencies]
@@ -36,6 +38,12 @@ required-features = ["native"]
 [[bin]]
 name = "rust-rag-cpu-avx2"
 required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "rust-rag-cuda"
+required-features = ["cuda-worker"]
 test = false
 bench = false
 

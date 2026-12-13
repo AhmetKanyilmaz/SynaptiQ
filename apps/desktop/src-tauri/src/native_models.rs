@@ -40,6 +40,7 @@ pub async fn native_models(state: State<'_, AppState>) -> Result<NativeModelLibr
         let mut system = sysinfo::System::new();
         system.refresh_memory();
         let optimized = !settings.native_portable_cpu
+            && settings.native_backend != rust_rag_providers::native::ExecutionBackend::Portable
             && rust_rag_providers::native::optimized_cpu_supported()
             && std::env::current_exe()
                 .is_ok_and(|p| p.with_file_name("rust-rag-cpu-avx2.exe").is_file());

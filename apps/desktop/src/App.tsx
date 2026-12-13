@@ -50,6 +50,7 @@ import type {
   ProviderStatus,
   SettingsResponse,
   NativeChatStage,
+  NativeMetrics,
   SystemOverview,
   Workspace,
 } from "./types";
@@ -112,6 +113,12 @@ export default function App() {
   const [modelDownload, setModelDownload] =
     useState<ModelDownloadEvent | null>(null);
   const [page, setPage] = useState<Page>("chat");
+  const [nativeMetrics, setNativeMetrics] = useState<NativeMetrics | null>(null);
+  useEffect(() => {
+    if (!isTauri()) return;
+    const subscription = bridge.nativeDiagnostics(setNativeMetrics);
+    return () => { void subscription.then((stop) => stop()); };
+  }, []);
   const nativeModels = useNativeModels(
     page === "models" && settings.setupCompleted && !isBrowserPreview,
   );
@@ -1493,6 +1500,7 @@ export default function App() {
 
           {page === "settings" && (
             <SettingsPanel
+              nativeMetrics={nativeMetrics}
               settings={settings}
               settingsResponse={settingsResponse}
               models={models}
@@ -1551,6 +1559,8 @@ function settingsFromResponse(response: SettingsResponse): AppSettings {
     nativeModelPath: response.nativeModelPath,
     nativeThreads: response.nativeThreads,
     nativePortableCpu: response.nativePortableCpu ?? false,
+    nativeBackend: response.nativePortableCpu ? "portable" : response.nativeBackend ?? "automatic",
+    nativeGpuLayers: response.nativeGpuLayers ?? null,
     nativeThinking: response.nativeThinking,
     nativeContextWindow: response.nativeContextWindow,
     embeddingModel: response.embeddingModel,

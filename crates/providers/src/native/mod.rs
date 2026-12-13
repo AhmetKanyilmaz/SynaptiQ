@@ -1,6 +1,8 @@
 //! Offline GGUF generation. Each engine owns its worker and cache.
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod cpu;
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod cuda;
 mod llama;
 mod output;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -46,11 +48,42 @@ pub enum NativeStage {
     Generating,
 }
 
+/// Per-model execution preference. GPU access requires a trusted worker supplied by the host.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecutionBackend {
+    #[default]
+    Automatic,
+    Portable,
+    Avx2,
+    Cuda,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuMetrics {
+    pub name: String,
+    pub compute_capability: String,
+    pub driver: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub incremental_bytes: u64,
+    pub offloaded_layers: u32,
+    pub total_layers: u32,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeMetrics {
     #[serde(skip_deserializing)]
     pub cpu_backend: &'static str,
+    #[serde(default)]
+    pub gpu: Option<GpuMetrics>,
+    #[serde(default)]
+    pub fallback_reasons: Vec<String>,
+    #[serde(skip)]
+    streamed: bool,
     pub cpu_instruction_sets: Vec<String>,
     pub peak_working_set_bytes: Option<u64>,
     pub model_load_ms: Option<u64>,
@@ -88,7 +121,8 @@ pub struct NativeModelConfig {
     prompt_microbatch: usize,
     optimized_batches: Option<(usize, usize)>,
     thinking: bool,
-    portable_cpu: bool,
+    execution: ExecutionBackend,
+    gpu_layers: Option<u32>,
     memory_budget: Option<u64>,
     output_timeout: Duration,
 }
@@ -106,7 +140,8 @@ impl NativeModelConfig {
             prompt_microbatch: 32,
             optimized_batches: None,
             thinking: false,
-            portable_cpu: false,
+            execution: ExecutionBackend::Automatic,
+            gpu_layers: None,
             memory_budget: None,
             output_timeout: Duration::from_secs(180),
         })
@@ -189,7 +224,19 @@ impl NativeModelConfig {
     /// Force the portable kernel even when an optimized worker is installed.
     #[must_use]
     pub fn with_portable_cpu(mut self, portable: bool) -> Self {
-        self.portable_cpu = portable;
+        self.execution = if portable {
+            ExecutionBackend::Portable
+        } else {
+            ExecutionBackend::Automatic
+        };
+        self
+    }
+
+    /// Use None for full offload or a positive layer cap for hybrid execution.
+    #[must_use]
+    pub fn with_execution(mut self, backend: ExecutionBackend, gpu_layers: Option<u32>) -> Self {
+        self.execution = backend;
+        self.gpu_layers = gpu_layers;
         self
     }
 
@@ -241,7 +288,28 @@ impl NativeEngine {
         worker_path: PathBuf,
     ) -> Result<Self, LlmError> {
         validate_local_path(&worker_path)?;
-        Self::spawn(process::AdaptiveCpu::new(worker_path), idle_timeout, gate)
+        Self::spawn(
+            process::AdaptiveCpu::new(worker_path, None),
+            idle_timeout,
+            gate,
+        )
+    }
+
+    /// Host-owned absolute worker paths. Only the isolated CUDA process loads CUDA DLLs.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn with_windows_workers(
+        idle_timeout: Duration,
+        gate: NativeLoadGate,
+        cpu: PathBuf,
+        cuda: PathBuf,
+    ) -> Result<Self, LlmError> {
+        validate_local_path(&cpu)?;
+        validate_local_path(&cuda)?;
+        Self::spawn(
+            process::AdaptiveCpu::new(cpu, Some(cuda)),
+            idle_timeout,
+            gate,
+        )
     }
 
     fn spawn<B: EngineBackend>(
@@ -519,6 +587,9 @@ struct ModelFile {
     bytes: u64,
     modified: Option<SystemTime>,
     optimized: bool,
+    execution: ExecutionBackend,
+    gpu_layers: Option<u32>,
+    context: usize,
 }
 
 fn validate_local_path(path: &Path) -> Result<(), LlmError> {
@@ -560,6 +631,9 @@ fn inspect_model(path: &Path) -> Result<ModelFile, LlmError> {
         bytes: metadata.len(),
         modified: metadata.modified().ok(),
         optimized: false,
+        execution: ExecutionBackend::Automatic,
+        gpu_layers: None,
+        context: 0,
     })
 }
 
@@ -571,7 +645,7 @@ fn run_worker<B: EngineBackend>(
 ) {
     let mut cached = None;
     loop {
-        let work = match if cached.is_some() {
+        let mut work = match if cached.is_some() {
             queue.recv_timeout(idle_timeout)
         } else {
             queue
@@ -598,7 +672,35 @@ fn run_worker<B: EngineBackend>(
             .diagnostics
             .as_ref()
             .and_then(|_| process::MemoryPeak::start(Arc::clone(&work.memory_pid)));
-        let result = execute(&backend, &work, &mut cached, &gate, &mut metrics);
+        let mut result = execute(&backend, &work, &mut cached, &gate, &mut metrics);
+        if metrics.cpu_backend == "cuda"
+            && !metrics.streamed
+            && !work.cancel.is_cancelled()
+            && matches!(
+                result,
+                Err(LlmError::NativeOutOfMemory
+                    | LlmError::NativeUnavailable
+                    | LlmError::NativeDecode)
+            )
+        {
+            let reason = if matches!(result, Err(LlmError::NativeOutOfMemory)) {
+                "vram"
+            } else {
+                "cudaExecution"
+            };
+            drop(cached.take());
+            work.config.execution = ExecutionBackend::Avx2;
+            metrics = NativeMetrics {
+                cpu_backend: "portable",
+                fallback_reasons: vec![reason.to_owned()],
+                cpu_threads: metrics.cpu_threads,
+                batch_threads: metrics.batch_threads,
+                prompt_batch: work.config.prompt_batch,
+                prompt_microbatch: work.config.prompt_microbatch,
+                ..NativeMetrics::default()
+            };
+            result = execute(&backend, &work, &mut cached, &gate, &mut metrics);
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(memory) = memory {
             metrics.peak_working_set_bytes = memory.finish();
@@ -633,6 +735,9 @@ fn execute<B: EngineBackend>(
     work.check_cancel()?;
     let mut file = inspect_model(&work.config.path)?;
     file.optimized = backend.optimized(work);
+    file.execution = work.config.execution;
+    file.gpu_layers = work.config.gpu_layers;
+    file.context = work.request.settings.context_window;
     if let Some(budget) = work.config.memory_budget {
         // The KV cache is model-dependent. This is an early admission estimate.
         let estimate = file
@@ -670,5 +775,12 @@ fn execute<B: EngineBackend>(
     metrics.cpu_instruction_sets.push("sse2".into());
     #[cfg(target_arch = "aarch64")]
     metrics.cpu_instruction_sets.push("neon".into());
-    backend.generate(model, work, metrics)
+    let result = backend.generate(model, work, metrics);
+    if (work.config.execution == ExecutionBackend::Cuda && metrics.cpu_backend != "cuda"
+        || work.config.execution == ExecutionBackend::Avx2 && metrics.cpu_backend == "portable")
+        && metrics.fallback_reasons.is_empty()
+    {
+        metrics.fallback_reasons.push("workerMissing".into());
+    }
+    result
 }

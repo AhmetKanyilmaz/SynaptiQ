@@ -235,11 +235,43 @@ async fn malformed_gguf_reaches_native_loader_and_returns_an_error() {
     assert_eq!(stream.next().await.unwrap(), Err(LlmError::InvalidModel));
 }
 
+fn local_test_engine() -> NativeEngine {
+    let idle = Duration::from_secs(30);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(worker) = std::env::var_os("RUST_RAG_TEST_CUDA_WORKER") {
+        let worker = PathBuf::from(worker);
+        return NativeEngine::with_windows_workers(
+            idle,
+            Default::default(),
+            worker.with_file_name("rust-rag-cpu-avx2.exe"),
+            worker,
+        )
+        .unwrap();
+    }
+    NativeEngine::new(idle).unwrap()
+}
+
+fn assert_local_backend(metrics: &NativeMetrics) {
+    if std::env::var_os("RUST_RAG_TEST_CUDA_WORKER").is_some() {
+        assert_eq!(
+            metrics.cpu_backend, "cuda",
+            "{:?}",
+            metrics.fallback_reasons
+        );
+        assert!(metrics.fallback_reasons.is_empty());
+        let gpu = metrics.gpu.as_ref().unwrap();
+        assert!(gpu.total_layers > 0);
+        assert_eq!(gpu.offloaded_layers, gpu.total_layers);
+    } else {
+        assert_eq!(metrics.cpu_backend, "portable");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a local GGUF, supplied explicitly through RUST_RAG_TEST_GGUF"]
 async fn local_gguf_smoke() {
     let path = std::env::var_os("RUST_RAG_TEST_GGUF").expect("set an absolute local GGUF path");
-    let engine = NativeEngine::new(Duration::from_secs(30)).unwrap();
+    let engine = local_test_engine();
     let (measurements, diagnostics) = mpsc::channel();
     let provider = engine
         .provider(NativeModelConfig::new(PathBuf::from(path)).unwrap())
@@ -275,6 +307,7 @@ async fn local_gguf_smoke() {
         "{text:?}"
     );
     let metrics = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_local_backend(&metrics);
     assert!(metrics.generated_tokens <= greeting.settings.max_output_tokens);
     assert!(metrics.first_visible_token_ms.is_some());
 
@@ -309,7 +342,7 @@ async fn local_gguf_smoke() {
 #[ignore = "requires a local hybrid Qwen3 GGUF through RUST_RAG_TEST_GGUF"]
 async fn local_gguf_thinking_budget() {
     let path = std::env::var_os("RUST_RAG_TEST_GGUF").expect("set an absolute local GGUF path");
-    let engine = NativeEngine::new(Duration::from_secs(30)).unwrap();
+    let engine = local_test_engine();
     let (measurements, diagnostics) = mpsc::channel();
     let provider = engine
         .provider(
@@ -338,6 +371,7 @@ async fn local_gguf_thinking_budget() {
         }
     }
     let metrics = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_local_backend(&metrics);
     assert!(metrics.reasoning_tokens > 0);
     assert_eq!(metrics.generated_tokens, 12);
     assert_eq!(metrics.stop_reason, Some("token_limit"));
@@ -373,5 +407,62 @@ impl TestFile {
 impl Drop for TestFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn cuda_oom_may_retry_only_before_streaming() {
+    struct Simulated(bool);
+    impl EngineBackend for Simulated {
+        type Model = ();
+        fn load(&self, _: &Path, _: &CancellationToken) -> Result<(), LlmError> {
+            Ok(())
+        }
+        fn generate(
+            &self,
+            _: &(),
+            work: &Work,
+            metrics: &mut NativeMetrics,
+        ) -> Result<(), LlmError> {
+            if work.config.execution == ExecutionBackend::Cuda {
+                metrics.cpu_backend = "cuda";
+                if self.0 {
+                    work.write("partial".into())?;
+                    metrics.streamed = true;
+                }
+                Err(LlmError::NativeOutOfMemory)
+            } else {
+                assert_eq!(metrics.fallback_reasons, ["vram"]);
+                work.write("cpu".into())
+            }
+        }
+    }
+    for started in [true, false] {
+        let engine = NativeEngine::spawn(
+            Simulated(started),
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .unwrap();
+        let file = TestFile::new(b"GGUF\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        let provider = engine.provider(
+            NativeModelConfig::new(&file.0)
+                .unwrap()
+                .with_execution(ExecutionBackend::Cuda, None),
+        );
+        let mut stream = provider
+            .generate_stream(request(), CancellationToken::new())
+            .await
+            .unwrap();
+        if started {
+            assert_eq!(stream.next().await.unwrap().unwrap(), "partial");
+            assert_eq!(
+                stream.next().await.unwrap(),
+                Err(LlmError::NativeOutOfMemory)
+            );
+        } else {
+            assert_eq!(stream.next().await.unwrap().unwrap(), "cpu");
+        }
+        assert!(stream.next().await.is_none());
     }
 }

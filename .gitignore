@@ -45,3 +45,4 @@ apps/desktop/dist/
 # at build time (see RELEASE.md). They are Microsoft binaries, not sources.
 apps/desktop/src-tauri/msvc-runtime/
 apps/desktop/src-tauri/native-cpu/
+apps/desktop/src-tauri/native-cuda/

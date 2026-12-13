@@ -75,7 +75,7 @@ jobs:
               ;;
           esac
           all='[
-            {"name":"windows-x64-nsis","group":"windows","os":"windows-latest","bundles":"nsis","expected":"*-setup.exe","artifact":"rust-rag-windows-x64-nsis","experimental":false},
+            {"name":"windows-x64-nsis","group":"windows","os":"windows-2022","bundles":"nsis","expected":"*-setup.exe","artifact":"rust-rag-windows-x64-nsis","experimental":false},
             {"name":"linux-x64-appimage","group":"linux","os":"ubuntu-22.04","bundles":"appimage","expected":"*.AppImage","artifact":"rust-rag-linux-x64-appimage","experimental":false},
             {"name":"macos-arm64-dmg","group":"macos","os":"macos-15","bundles":"dmg","expected":"*.dmg","artifact":"rust-rag-macos-arm64-dmg","experimental":false},
             {"name":"macos-x64-dmg","group":"macos","os":"macos-15-intel","bundles":"dmg","expected":"*.dmg","artifact":"rust-rag-macos-x64-dmg","experimental":true}
@@ -100,7 +100,7 @@ jobs:
     # only the macOS Intel entry may fail the run, so no other platform can block
     # Windows packaging or its artifacts.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.group == 'windows' && 300 || 120 }}
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
@@ -209,11 +209,21 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/stage-native-cpu.ps1 -TargetDir (Join-Path $env:RUNNER_TEMP 'rust-rag-windows-avx2')
 
+      - name: Build isolated CUDA worker and stage NVIDIA redistributables
+        if: matrix.group == 'windows'
+        shell: pwsh
+        run: ./.github/scripts/stage-native-cuda.ps1 -PrepareToolkit -TargetDir (Join-Path $env:RUNNER_TEMP 'rr-cu')
+
       # Bundles produced here are unsigned. Signing/notarization is a manual
       # follow-up step documented in RELEASE.md.
       - name: Build Tauri bundles (${{ matrix.bundles }})
         working-directory: apps/desktop
-        run: npm run tauri -- build --bundles "${{ matrix.bundles }}" -- --locked
+        run: npm run tauri -- build --bundles "${{ matrix.bundles }}" ${{ matrix.group == 'windows' && '--config src-tauri/tauri.cuda.conf.json' || '' }} -- --locked
+
+      - name: Verify portable Windows GGML settings
+        if: matrix.group == 'windows'
+        shell: pwsh
+        run: ./.github/scripts/verify-portable-ggml.ps1
 
       - name: Collect installers
         shell: bash
@@ -228,12 +238,15 @@ jobs:
             exit 1
           fi
           cp -v "${files[0]}" "$out/"
+          printf 'Installer size in bytes: %s\n' "$(wc -c < "${files[0]}")"
 
       - name: Verify FastEmbed and ONNX Runtime requirements
         shell: bash
         run: bash .github/scripts/verify-fastembed-runtime.sh
 
       - name: Audit installer runtime dependencies
+        env:
+          RUST_RAG_REQUIRE_CUDA: "1"
         shell: bash
         run: bash .github/scripts/verify-installer-runtime.sh
 

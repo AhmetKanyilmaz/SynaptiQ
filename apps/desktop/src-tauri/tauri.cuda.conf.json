@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "resources": {
+      "native-cuda/rust-rag-cuda.exe": "rust-rag-cuda.exe",
+      "native-cuda/cudart64_12.dll": "cudart64_12.dll",
+      "native-cuda/cublas64_12.dll": "cublas64_12.dll",
+      "native-cuda/cublasLt64_12.dll": "cublasLt64_12.dll",
+      "native-cuda/NVIDIA-CUDA-LICENSE.txt": "NVIDIA-CUDA-LICENSE.txt",
+      "native-cuda/NVIDIA-CUBLAS-LICENSE.txt": "NVIDIA-CUBLAS-LICENSE.txt"
+    }
+  }
+}

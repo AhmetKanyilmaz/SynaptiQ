@@ -40,7 +40,7 @@ clean-machine installation check.
 
 | Platform | Runner label | Bundle | Artifact |
 | --- | --- | --- | --- |
-| Windows x64 | `windows-latest` | NSIS `-setup.exe` | `rust-rag-windows-x64-nsis` |
+| Windows x64 | `windows-2022` | NSIS `-setup.exe` | `rust-rag-windows-x64-nsis` |
 | Linux x64 | `ubuntu-22.04` | `.AppImage` | `rust-rag-linux-x64-appimage` |
 | macOS ARM64 | `macos-15` | `.dmg` | `rust-rag-macos-arm64-dmg` |
 | macOS Intel | `macos-15-intel` | `.dmg` | `rust-rag-macos-x64-dmg` |
@@ -88,7 +88,8 @@ npm run tauri -- build --bundles dmg -- --locked        # macOS
 # Windows (Git Bash): stage the MSVC redistributable and AVX2 worker.
 bash ../../.github/scripts/stage-msvc-runtime.sh
 powershell.exe -NoProfile -File ../../.github/scripts/stage-native-cpu.ps1
-npm run tauri -- build --bundles nsis -- --locked
+powershell.exe -NoProfile -File ../../.github/scripts/stage-native-cuda.ps1 -PrepareToolkit
+npm run tauri -- build --bundles nsis --config src-tauri/tauri.cuda.conf.json -- --locked
 ```
 
 Without `--bundles`, the CLI uses the `bundle.targets` value from
@@ -128,6 +129,40 @@ Verify file locking and exclusive same-directory publication on the target
 volume. Windows uses a no-replace move and does not require hard links. Include a clean-profile offline import and a consent-gated download
 in installer acceptance. The Rust manager adds `fs2` 0.4.3 (MIT OR Apache-2.0)
 for file locks and disk space. It requires no external downloader or service.
+
+The Windows NSIS workflow builds a separate x64 `rust-rag-cuda.exe` in a
+fresh Cargo target with the pinned 0.1.161 bindings and `cuda-no-vmm`.
+Only that invocation enables `cuda-worker`. Never enable it workspace-wide.
+CPU builds require no CUDA SDK. The build script prepares a temporary
+[CUDA 12.8 Update 1 SDK](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json)
+with SHA-256 checks for nvcc 12.8.93, CCCL and cudart 12.8.90 and
+cuBLAS 12.8.4.1. Use VS 2022 17.14, x64 MSVC 14.44 and Ninja on the
+Windows 2022 builder. For local SM 7.5 checks with the installed Toolkit
+and cached crates use a separate target directory and `-Offline -LocalSm75`.
+Release targets native SM 75, 80, 89, 90, 100 and 120 (GGML selects 120a). Check runner
+space, build duration and the resulting image on each supported family.
+
+The same setup.exe includes the CUDA worker, hash-pinned
+`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll` and two
+NVIDIA license notices. Do not redistribute drivers, developer tools or
+model files. Review the proprietary
+[CUDA 12.8.1 EULA and Attachment A](https://docs.nvidia.com/cuda/archive/12.8.1/eula/index.html)
+before distribution. Retain the notices and ensure the application's
+terms satisfy NVIDIA's redistribution conditions. These components have
+separate terms from llama.cpp. The runtime audit requires staged byte
+identity, x64 PE images, expected CUDA imports and CPU host isolation.
+The Windows job also checks the host GGML release configuration with
+`.github/scripts/verify-portable-ggml.ps1`. Always use a separate Cargo
+target for any specialized build. A reused CMake configuration can keep
+AVX enabled even if the current environment requests portable settings.
+
+The SM 7.5 staging test added 926,963,290 bytes (884.02 MiB) on disk.
+With NSIS 3.13 and solid LZMA, two identical inert fixtures differing only
+in the six CUDA resources differed by 468,139,035 bytes (446.45 MiB).
+Multi-architecture machine code and the full desktop compression stream
+will change that number.
+Before publishing, compare setup sizes and test clean installations
+with and without a compatible NVIDIA driver, without a system Toolkit.
 
 The Windows bundle includes `rust-rag-cpu-avx2.exe` alongside the portable
 desktop binary. `.github/scripts/stage-native-cpu.ps1` builds just the worker

@@ -43,15 +43,34 @@ fn backend() -> Result<&'static LlamaBackend, LlmError> {
         .map_err(|_| LlmError::NativeUnavailable)
 }
 
+pub(super) fn load_layers(
+    path: &Path,
+    cancellation: &CancellationToken,
+    layers: u32,
+) -> Result<LlamaModel, LlmError> {
+    let cancellation = cancellation.clone();
+    let params = LlamaModelParams::default()
+        .with_n_gpu_layers(layers)
+        .with_progress_callback(move |_| !cancellation.is_cancelled());
+    LlamaModel::load_from_file(backend()?, path, &params).map_err(|_| LlmError::InvalidModel)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn cuda_device() -> Result<llama_cpp_2::LlamaBackendDevice, LlmError> {
+    if !backend()?.supports_gpu_offload() {
+        return Err(LlmError::NativeUnavailable);
+    }
+    llama_cpp_2::list_llama_ggml_backend_devices()
+        .into_iter()
+        .find(|d| d.backend == "CUDA" && d.memory_total > 0)
+        .ok_or(LlmError::NativeUnavailable)
+}
+
 impl EngineBackend for CpuBackend {
     type Model = LlamaModel;
 
     fn load(&self, path: &Path, cancellation: &CancellationToken) -> Result<LlamaModel, LlmError> {
-        let cancellation = cancellation.clone();
-        let params = LlamaModelParams::default()
-            .with_n_gpu_layers(0)
-            .with_progress_callback(move |_| !cancellation.is_cancelled());
-        LlamaModel::load_from_file(backend()?, path, &params).map_err(|_| LlmError::InvalidModel)
+        load_layers(path, cancellation, 0)
     }
 
     fn generate(
@@ -68,19 +87,29 @@ impl EngineBackend for CpuBackend {
             return Err(LlmError::Configuration("prompt and output exceed the native model context; reduce retrieval or output limits".into()));
         }
         let batch_size = work.config.prompt_batch;
+        let offload =
+            work.config.execution == super::ExecutionBackend::Cuda && cfg!(feature = "cuda-worker");
         let params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(capacity as u32))
             .with_n_batch(batch_size as u32)
             .with_n_ubatch(work.config.prompt_microbatch as u32)
             .with_n_threads(work.config.threads)
             .with_n_threads_batch(work.config.batch_threads.unwrap_or(work.config.threads))
-            .with_offload_kqv(false)
-            .with_op_offload(false);
+            .with_offload_kqv(offload)
+            .with_op_offload(offload);
         let creating = Instant::now();
         let mut context = model
             .new_context(backend()?, params)
             .map_err(|_| LlmError::NativeOutOfMemory)?;
         metrics.context_creation_ms = Some(millis(creating));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if offload && let Some(gpu) = &mut metrics.gpu {
+            let device = cuda_device()?;
+            let free = device.memory_free as u64;
+            gpu.incremental_bytes = gpu.available_bytes.saturating_sub(free);
+            gpu.available_bytes = free;
+            gpu.used_bytes = gpu.total_bytes.saturating_sub(free);
+        }
         let mut batch = LlamaBatch::new(batch_size, 1);
         let mut position = 0;
         work.report(NativeStage::EvaluatingPrompt);

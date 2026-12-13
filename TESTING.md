@@ -662,3 +662,114 @@ interruption before inventory commit and independent store lock contention.
 Provider tests passed 12 with two optional cases ignored. Desktop tests
 passed 26. The process restart used the Rust SDK example, not an installed
 Tauri window. Physical exFAT testing and installed GUI restart remain open.
+
+## Phase 11.3.1 Windows CUDA
+
+Use an isolated CUDA target and a CPU-only benchmark executable. In an
+x64 developer shell with the installed 12.8 Update 1 Toolkit, libclang,
+a compatible CMake generator and cached dependencies, run the following
+from the workspace root. Set `$small` and `$large` to existing absolute
+Qwen3 Q4_K_M GGUF paths. No command fetches weights.
+
+```powershell
+powershell -NoProfile -File .github/scripts/stage-native-cpu.ps1 -Offline
+powershell -NoProfile -File .github/scripts/stage-native-cuda.ps1 -Offline -LocalSm75
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("portable-" + [guid]::NewGuid())
+$env:GGML_CPU_REPACK = 'OFF'
+cargo build --offline --locked --release -p rust-rag-providers --features native --example native_cpu_bench
+powershell -NoProfile -File .github/scripts/verify-portable-ggml.ps1
+if ($LASTEXITCODE) { throw "Unverified portable host" }
+$avx = (Resolve-Path apps/desktop/src-tauri/native-cpu/rust-rag-cpu-avx2.exe).Path
+$cuda = (Resolve-Path apps/desktop/src-tauri/native-cuda/rust-rag-cuda.exe).Path
+$bench = Join-Path $env:CARGO_TARGET_DIR 'release/examples/native_cpu_bench.exe'
+python crates/providers/examples/measure_cuda.py --bench $bench --avx2 $avx --cuda $cuda --small $small --large $large
+$env:RUST_RAG_TEST_GGUF = $large
+$env:RUST_RAG_TEST_CUDA_WORKER = $cuda
+cargo test --locked --offline -p rust-rag-providers --features native --lib local_gguf_ -- --ignored --test-threads=1
+```
+
+The real-model tests require automatic selection of CUDA when that worker
+variable is set. Clear it to check portable CPU. The Python driver is only
+for developers on a single NVIDIA GPU machine (telemetry uses index 0).
+Use `--modes full partial avx2 portable` or `--sizes small large` to select
+subsets. The driver fails on unexpected backend, short output, missing
+telemetry or a warm weight reload. It records a fresh process load, then
+five warm requests of 200 tokens each, then one cancellation. OS file
+caches are not cleared. Each request creates a new inference context.
+
+The December 2026 run used an i5-10300H, 16 GiB RAM, GTX 1650 4 GiB,
+SM 7.5 and Windows driver 572.61. Local compilation used VS 2019 MSVC
+14.29 for CUDA C++, nvcc 12.8.93 and a 14.44 Rust linker. All eight cases
+use the same 58-token story prompt, temperature zero, thinking disabled,
+context 4096, batch and microbatch 32, four generation and four batch
+threads. An initial counting prompt stopped early and was excluded.
+Partial CUDA keeps the remaining layers on the worker's portable CPU
+kernels. The host never runs the AVX2 worker and the GPU worker together.
+
+The first 4B full-offload attempt selected AVX2 with reason `vram`.
+GGML had already initialized CUDA when the second admission check
+reserved startup space again. The second check now reserves 192 MiB
+of scratch plus context space. The parent still reserves 384 MiB plus
+context space. With an absent worker and then absent runtime files,
+0.6B explicitly reported `workerMissing` and `runtime` respectively and
+streamed through AVX2. Simulated allocation errors cover the no-retry
+boundary after streamed output.
+
+### GTX 1650 measurements
+
+Each warm cell shows the median and observed minimum-maximum when different
+at the displayed precision. Cold load includes worker launch and probing
+where applicable. All 40 warm requests reused weights. First means first
+visible text at the Rust provider boundary. Cancellation starts 100 ms
+after the prompt stage event on an extra request. The stream consumer
+observed it in under 1 ms in every case. The in-process portable engine
+can still spend tens of seconds finishing a native batch.
+
+| Model | Engine | Cold load / first (ms) | Prompt tok/s | Generation tok/s | Warm first (ms) | Worker cancel (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| 0.6B | Portable | 408 / 9826 | 6.35 (6.25-6.46) | 3.75 (3.55-3.77) | 9212 (9063-9390) | 4755 |
+| 0.6B | AVX2 | 391 / 1479 | 144.28 (120.58-149.48) | 33.36 (31.61-37.51) | 500 (488-560) | 67 |
+| 0.6B | CUDA 14/29 | 986 / 3583 | 24.39 (20.08-24.96) | 7.52 (7.42-7.81) | 2569 (2499-3074) | 121 |
+| 0.6B | CUDA 29/29 | 1001 / 1150 | 1414.63 (1414.63-1450.00) | 136.40 (112.83-137.92) | 100 (99-104) | 83 |
+| 4B | Portable | 366 / 72075 | 0.82 (0.80-0.83) | 0.66 (0.65-0.66) | 71103 (70145-72700) | 39656 |
+| 4B | AVX2 | 636 / 3849 | 20.49 (20.18-20.71) | 6.56 (6.52-6.60) | 2951 (2902-2975) | 228 |
+| 4B | CUDA 18/37 | 1359 / 20611 | 3.18 (3.13-3.34) | 1.26 (1.17-1.28) | 18596 (17841-18977) | 256 |
+| 4B | CUDA 37/37 | 2138 / 2666 | 257.78 (257.78-258.93) | 41.95 (41.08-42.64) | 474 (470-475) | 260 |
+
+Memory figures are MiB. The 100 ms RAM sampler tracks the inference
+process, excluding the separate desktop host for worker runs. Device-wide
+nvidia-smi samples every 250 ms use a 31 MiB baseline. Each run contributes
+its peak memory, mean utilization and peak temperature. GGML reports a
+different Windows allocation budget. For example the warm 4B full context
+reported about 311 MiB available via GGML. The measured device peak was
+3068 MiB. Do not equate the CUDA budget with physical residency.
+
+| Model | Engine | Cold RAM | Warm peak RAM | GPU peak / increase | GPU utilization (%) | Peak temperature (C) |
+|---|---|---:|---:|---:|---:|---:|
+| 0.6B | Portable | 888 | 888 (887-888) | 31 / 0 | 0.0 | 51 (51-52) |
+| 0.6B | AVX2 | 887 | 887 (885-887) | 31 / 0 | 0.0 | 54 |
+| 0.6B | CUDA 14/29 | 978 | 977 (977-979) | 556 / 525 | 20.7 (19.2-21.4) | 50 (49-51) |
+| 0.6B | CUDA 29/29 | 735 | 737 (736-738) | 934 / 903 | 71.0 (63.0-72.0) | 55 (54-56) |
+| 4B | Portable | 3022 | 3022 (3021-3022) | 31 / 0 | 0.0 | 50 (49-52) |
+| 4B | AVX2 | 3023 | 3021 (3021-3022) | 31 / 0 | 0.0 | 54 |
+| 4B | CUDA 18/37 | 3053 | 3036 (3034-3052) | 1672 / 1641 | 9.9 (9.4-10.8) | 54 (50-55) |
+| 4B | CUDA 37/37 | 2744 | 2746 (2745-2747) | 3068 / 3037 | 88.6 (86.8-89.2) | 60 (58-61) |
+
+The initial portable target failed the AVX-off check. Its results were
+discarded. The portable rows used a clean release target with CPU repacking
+disabled, verified by the same script that rejected the old cache. The
+other rows executed in separate worker binaries via IPC. The 4B full
+result is near the preliminary 43.20 tokens/s LM Studio observation.
+Different prompts, token counts, sampling and first-token definitions
+prevent a controlled comparison. No standalone upstream CUDA benchmark
+binary was available.
+
+Both opt-in 4B CUDA tests passed on the staged worker, including automatic
+selection, Turkish streaming, cached limits, cancellation and hidden
+thinking. Closing the parent pipe 250 ms after the CUDA load request
+stopped the worker in 141 ms. No native worker remained after testing.
+The provider suite
+passed 16 unit and 10 HTTP tests. Four application tests, six desktop
+settings tests and 28 frontend tests passed. These runs cover the Rust
+provider and frontend components separately. Installed end-to-end GUI
+and multi-architecture installer validation remain outstanding.

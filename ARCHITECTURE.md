@@ -229,7 +229,7 @@ queued and active work retain deletion protection through cancellation.
 Recommendations use available memory, remaining disk space, CPU dispatch,
 logical cores and the configured context. The estimate adds FP16 key/value
 storage for eight 128-wide KV heads per layer and a 512 MiB allowance to
-weight bytes. VRAM is indicative only. GPU execution remains unavailable.
+weight bytes. VRAM estimates are indicative. CUDA admission is checked at inference time.
 Structural checks do not establish model quality or complete llama.cpp support.
 
 ### Native GGUF inference
@@ -278,6 +278,30 @@ and the parent terminates it on cancellation, idle eviction or engine drop.
 The worker watches the input pipe during model loading and generation and
 exits when its parent closes the pipe or terminates unexpectedly.
 The host can force the portable engine per model configuration.
+
+On Windows x64, `NativeEngine::with_windows_workers` accepts trusted,
+absolute CPU and CUDA paths from the SDK consumer. Tauri supplies siblings
+of its executable. `NativeModelConfig::with_execution` selects automatic,
+portable, AVX2 or CUDA execution. Automatic and NVIDIA requests try the
+isolated worker before AVX2 and portable CPU. Other platforms retain
+portable inference. No path opens a network connection or switches providers.
+
+The parent checks local runtime files and queries System32 nvidia-smi with
+a timeout. It chooses the eligible UUID with the most free memory (SM 7.5,
+8.x, 9.x, 10.x or 12.0 and Windows driver 572.61+). The child confirms a CUDA device with GGML,
+rechecks free memory and loads the GGUF with the requested GPU layer limit
+or all layers. KV and operations can also be offloaded. The VRAM reserve
+is a heuristic. Placement diagnostics count transformer layers plus the
+output layer, capped at the requested count. Memory values are device-wide
+samples after context creation.
+
+The model cache key includes execution choice, layer limit and context.
+The existing process protocol carries progress, UTF-8 chunks and metrics.
+Startup failure or an execution failure before output can select local
+CPU with diagnostic reason codes. After any streamed text or cancellation
+the engine never retries the answer. Cancellation and idle removal close
+the worker and release the GPU context. An absent nvidia-smi or driver
+also selects CPU. Neither the SDK nor the desktop installs a driver.
 
 The pinned GGML directory loader loads candidate DLLs before consulting the
 CPU score function. The Windows package therefore uses separately built,
