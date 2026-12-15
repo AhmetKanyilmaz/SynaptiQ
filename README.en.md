@@ -29,7 +29,7 @@ The Rust core is independent of Tauri. A stable Rust SDK and future Kotlin/Swift
 
 ## Installation and usage
 
-Windows x64 is the primary target. The Windows NSIS installer has been built successfully in [GitHub Actions](https://github.com/AhmetKanyilmaz/rust-rag/actions/runs/49559261113); published releases will appear on the [Releases page](https://github.com/AhmetKanyilmaz/rust-rag/releases). An NVIDIA driver is required for CUDA; users do not need the CUDA Toolkit. CPU-only operation requires no GPU. The tested laptop had 16 GB RAM and a GTX 1650 with 4 GB VRAM; model, context and available memory determine actual requirements.
+Windows x64 is the primary target. Download the verified [SynaptiQ v0.1.0 Windows x64 ZIP installer](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/download/v0.1.0/SynaptiQ-v0.1.0-Windows-x64.zip) (519 MiB), or view the [release notes](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/tag/v0.1.0) and [SHA-256 checksums](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/download/v0.1.0/SHA256SUMS.txt). An NVIDIA driver is required for CUDA; users do not need the CUDA Toolkit. CPU-only operation requires no GPU. The tested laptop had 16 GB RAM and a GTX 1650 with 4 GB VRAM; model, context and available memory determine actual requirements.
 
 After installation, select or explicitly download a GGUF model and an embedding model for document search. Add files, wait for indexing, and use document or automatic chat mode. Click citations to inspect available evidence. General chat does not require document retrieval. Initial downloads need network access; local inference can run offline afterwards.
 

@@ -12,9 +12,14 @@ Rust tabanlı, yerel öncelikli yapay zekâ asistanı — sohbet, kod ve belgele
 
 [![Rust](https://img.shields.io/badge/Rust-2024-orange)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app/)
-[![Windows](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/AhmetKanyilmaz/rust-rag/releases)
-[![CI](https://github.com/AhmetKanyilmaz/rust-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/AhmetKanyilmaz/rust-rag/actions/workflows/ci.yml)
+[![CI](https://github.com/AhmetKanyilmaz/SynaptiQ/actions/workflows/ci.yml/badge.svg)](https://github.com/AhmetKanyilmaz/SynaptiQ/actions/workflows/ci.yml)
 [![Lisans](https://img.shields.io/badge/Lisans-Apache%202.0-218B82)](LICENSE)
+
+<br/>
+
+[![Windows x64 ZIP indir](https://img.shields.io/badge/Windows%20x64%20v0.1.0-ZIP%20indir-218B82?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/download/v0.1.0/SynaptiQ-v0.1.0-Windows-x64.zip)
+
+[v0.1.0 sürüm notları](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/tag/v0.1.0) · 519 MiB
 
 </div>
 
@@ -44,8 +49,9 @@ Ollama veya ayrı bir sunucu kurmanız gerekmez. İsterseniz doğrudan bir GGUF 
 
 ### Windows x64
 
-- [GitHub Releases](https://github.com/AhmetKanyilmaz/rust-rag/releases) sayfasından yayımlanan sürümleri takip edebilirsiniz.
-- İlk v0.1.0 kurulum paketi, [başarılı Windows NSIS derlemesinde](https://github.com/AhmetKanyilmaz/rust-rag/actions/runs/49559261113) oluşturulmuştur. Release yayımlanana kadar GitHub hesabınızla giriş yaparak çalışmanın **Artifacts** bölümündeki `rust-rag-windows-x64-nsis` arşivini indirebilirsiniz (Actions arşivleri süreli saklanır).
+**[SynaptiQ v0.1.0 Windows x64 ZIP dosyasını indir](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/download/v0.1.0/SynaptiQ-v0.1.0-Windows-x64.zip)** (519 MiB)
+
+[Sürüm notları](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/tag/v0.1.0) · [SHA-256 doğrulama dosyası](https://github.com/AhmetKanyilmaz/SynaptiQ/releases/download/v0.1.0/SHA256SUMS.txt) · [Tüm sürümler](https://github.com/AhmetKanyilmaz/SynaptiQ/releases)
 
 1. ZIP arşivini açın ve içindeki `-setup.exe` dosyasını çalıştırın.
 2. SynaptiQ'yu açıp **Modeller** ekranından bir model indirin veya bilgisayarınızdaki GGUF dosyasını seçin.
@@ -162,8 +168,8 @@ Bunlar gelecek sürümler için planlanan çalışmalardır. Güncel yol haritas
 Kaynak koddan çalıştırmak için Rust, Node.js/npm, CMake, C++ araç zinciri ve libclang gerekir. Windows CUDA derleme gereksinimleri ve paketleme adımları [RELEASE.md](RELEASE.md) dosyasındadır.
 
 ```bash
-git clone https://github.com/AhmetKanyilmaz/rust-rag.git
-cd rust-rag
+git clone https://github.com/AhmetKanyilmaz/SynaptiQ.git
+cd SynaptiQ
 cargo check --workspace --locked
 cargo test --workspace --locked
 cd apps/desktop
@@ -177,7 +183,7 @@ npm run tauri -- dev
 
 ## Katkı ve lisans
 
-Hata bildirimleri ve öneriler için [Issues](https://github.com/AhmetKanyilmaz/rust-rag/issues) bölümünü kullanabilirsiniz.
+Hata bildirimleri ve öneriler için [Issues](https://github.com/AhmetKanyilmaz/SynaptiQ/issues) bölümünü kullanabilirsiniz.
 
 SynaptiQ [Apache-2.0](LICENSE) lisansı ile geliştirilmektedir. Native çıkarım bileşenlerinin bildirimleri [native-inference.txt](apps/desktop/src-tauri/licenses/native-inference.txt) dosyasında yer alır; model lisansları ayrıca geçerlidir.
 
