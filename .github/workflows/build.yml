@@ -198,7 +198,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/rr-cu/verified-worker
-          key: cuda-v1-win2022-x64-12.8.1-msvc${{ env.RUST_RAG_MSVC }}-sm75-80-89-90-100-120-rust1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/**', 'crates/providers/Cargo.toml', 'crates/providers/build.rs', 'crates/providers/src/**', '.github/scripts/stage-native-cuda.ps1', '.github/scripts/windows-msvc.ps1') }}
+          key: cuda-v1-win2022-x64-12.8.1-msvc${{ env.RUST_RAG_MSVC }}-sm75-80-89-90-100-120-rust1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/**', 'crates/providers/Cargo.toml', 'crates/providers/build.rs', 'crates/providers/src/**', '.github/scripts/stage-native-cuda.ps1', '.github/scripts/verify-worker-protocol.ps1', '.github/scripts/windows-msvc.ps1') }}
 
       - name: Build isolated CUDA worker and stage NVIDIA redistributables
         if: matrix.group == 'windows'

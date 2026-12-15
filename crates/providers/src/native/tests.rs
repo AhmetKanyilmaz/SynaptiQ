@@ -238,6 +238,15 @@ async fn malformed_gguf_reaches_native_loader_and_returns_an_error() {
 fn local_test_engine() -> NativeEngine {
     let idle = Duration::from_secs(30);
     #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(worker) = std::env::var_os("RUST_RAG_TEST_AVX2_WORKER") {
+        return NativeEngine::with_windows_cpu_worker(
+            idle,
+            Default::default(),
+            PathBuf::from(worker),
+        )
+        .unwrap();
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(worker) = std::env::var_os("RUST_RAG_TEST_CUDA_WORKER") {
         let worker = PathBuf::from(worker);
         return NativeEngine::with_windows_workers(
@@ -262,6 +271,16 @@ fn assert_local_backend(metrics: &NativeMetrics) {
         let gpu = metrics.gpu.as_ref().unwrap();
         assert!(gpu.total_layers > 0);
         assert_eq!(gpu.offloaded_layers, gpu.total_layers);
+    } else if std::env::var_os("RUST_RAG_TEST_OLD_WORKER").is_some() {
+        assert_eq!(metrics.cpu_backend, "portable");
+        assert!(
+            metrics
+                .fallback_reasons
+                .iter()
+                .any(|reason| reason == "avx2")
+        );
+    } else if std::env::var_os("RUST_RAG_TEST_AVX2_WORKER").is_some() {
+        assert_eq!(metrics.cpu_backend, "avx2");
     } else {
         assert_eq!(metrics.cpu_backend, "portable");
     }
@@ -285,6 +304,21 @@ async fn local_gguf_smoke() {
     greeting.user_prompt = "Merhaba".into();
     greeting.settings.context_window = 4096;
     greeting.settings.temperature = 0.2;
+    let counted = provider
+        .count_prompt_tokens(greeting.clone(), CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("native provider supports counting");
+    assert!(counted.prompt_tokens > 0);
+    assert!(counted.context_limit >= counted.prompt_tokens + greeting.settings.max_output_tokens);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        provider
+            .count_prompt_tokens(greeting.clone(), cancelled)
+            .await,
+        Err(LlmError::Cancelled)
+    ));
     let mut stream = provider
         .generate_stream(greeting.clone(), CancellationToken::new())
         .await
@@ -307,6 +341,11 @@ async fn local_gguf_smoke() {
         "{text:?}"
     );
     let metrics = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(metrics.prompt_tokens, counted.prompt_tokens);
+    assert!(
+        metrics.model_load_ms.is_none(),
+        "generation should reuse the counted model"
+    );
     assert_local_backend(&metrics);
     assert!(metrics.generated_tokens <= greeting.settings.max_output_tokens);
     assert!(metrics.first_visible_token_ms.is_some());
@@ -326,6 +365,24 @@ async fn local_gguf_smoke() {
         metrics.model_load_ms.is_none(),
         "should reuse the loaded model"
     );
+
+    let mut too_long = greeting.clone();
+    too_long.user_prompt = "word ".repeat(5000);
+    let long_count = provider
+        .count_prompt_tokens(too_long.clone(), CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(long_count.prompt_tokens > long_count.context_limit);
+    let mut rejected = provider
+        .generate_stream(too_long, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected.next().await,
+        Some(Err(LlmError::Configuration(_)))
+    ));
+    let _ = diagnostics.recv_timeout(Duration::from_secs(1)).unwrap();
 
     greeting.settings.max_output_tokens = 64;
     let stop = CancellationToken::new();

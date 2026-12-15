@@ -497,6 +497,7 @@ impl AskOptions {
             retrieval: self.retrieval.clone(),
             context_token_budget: self.context_tokens,
             generation: self.generation.clone(),
+            processing: rust_rag_application::DocumentProcessing::Hybrid,
         }
     }
 }

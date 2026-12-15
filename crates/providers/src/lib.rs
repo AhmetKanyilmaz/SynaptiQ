@@ -16,5 +16,5 @@ pub use remote::{AnthropicProvider, GeminiProvider, OpenAiCompatibleProvider, Op
 pub use tokio_util::sync::CancellationToken;
 pub use types::{
     GenerationRequest, GenerationSettings, GenerationStream, LlmProvider, ModelAvailability,
-    ProviderStream, cancellation_token,
+    PromptTokenCount, ProviderStream, cancellation_token,
 };

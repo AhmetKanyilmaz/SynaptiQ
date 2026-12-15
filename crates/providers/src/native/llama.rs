@@ -73,6 +73,20 @@ impl EngineBackend for CpuBackend {
         load_layers(path, cancellation, 0)
     }
 
+    fn count(&self, model: &LlamaModel, work: &Work) -> Result<crate::PromptTokenCount, LlmError> {
+        work.check_cancel()?;
+        let tokens = chat_tokens(model, &work.request, work.config.thinking)?;
+        work.check_cancel()?;
+        Ok(crate::PromptTokenCount {
+            prompt_tokens: tokens.len(),
+            context_limit: work
+                .request
+                .settings
+                .context_window
+                .min(model.n_ctx_train() as usize),
+        })
+    }
+
     fn generate(
         &self,
         model: &LlamaModel,
@@ -210,7 +224,7 @@ impl EngineBackend for CpuBackend {
     }
 }
 
-fn chat_tokens(
+pub(super) fn chat_tokens(
     model: &LlamaModel,
     request: &GenerationRequest,
     thinking: bool,

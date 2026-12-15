@@ -109,9 +109,13 @@ async fn openai_compatible_provider_streams_sse_text() {
         "data: {\"choices\":[{\"delta\":{\"content\":\"Merhaba\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" dünya\"}}]}\n\ndata: [DONE]\n\n",
     )
     .await;
-    let provider =
-        OpenAiCompatibleProvider::new(endpoint, "mock-model", None, Duration::from_secs(3))
-            .expect("provider should initialize");
+    let provider = OpenAiCompatibleProvider::new(
+        endpoint,
+        "mock-model",
+        Some(SecretString::from("fixture-only".to_owned())),
+        Duration::from_secs(3),
+    )
+    .expect("provider should initialize");
     let request = GenerationRequest {
         system_prompt: "Grounded system".to_owned(),
         user_prompt: "Evidence and question".to_owned(),
@@ -129,6 +133,11 @@ async fn openai_compatible_provider_streams_sse_text() {
     let request = server.await.expect("mock server should finish");
     assert_eq!(output, "Merhaba dünya");
     assert!(request.starts_with("POST /v1/chat/completions "));
+    assert!(
+        request
+            .to_lowercase()
+            .contains("authorization: bearer fixture-only")
+    );
 }
 
 #[tokio::test]
@@ -424,4 +433,43 @@ async fn provider_timeouts_are_distinct_from_connection_errors() {
         })
     ));
     server.await.expect("connection mock should finish");
+}
+
+#[tokio::test]
+async fn compatible_connection_uses_same_auth_and_normalized_base() {
+    for (status, model) in [
+        ("200 OK", "mock-model"),
+        ("200 OK", "missing"),
+        ("401 Unauthorized", "mock-model"),
+    ] {
+        let (base, server) = mock_server(
+            status,
+            "application/json",
+            r#"{"data":[{"id":"mock-model"}]}"#,
+        )
+        .await;
+        let provider = OpenAiCompatibleProvider::new(
+            format!("{base}/"),
+            model,
+            Some(SecretString::from("fixture-only".to_owned())),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let result = provider.check_availability().await;
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /v1/models "));
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer fixture-only")
+        );
+        if status.starts_with("401") {
+            assert!(matches!(
+                result,
+                Err(LlmError::HttpStatus { status: 401, .. })
+            ));
+        } else {
+            assert_eq!(result.unwrap().available, model == "mock-model");
+        }
+    }
 }

@@ -421,6 +421,67 @@ impl LlmProvider for NativeProvider {
         })
     }
 
+    async fn count_prompt_tokens(
+        &self,
+        request: GenerationRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Option<crate::PromptTokenCount>, LlmError> {
+        request.settings.validate()?;
+        if request.settings.context_window > 65_536
+            || request.settings.max_output_tokens >= request.settings.context_window
+        {
+            return Err(LlmError::Configuration(
+                "native output must fit in the context window".into(),
+            ));
+        }
+        if cancellation.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        let cancel = cancellation.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let (output, mut receiver) = async_mpsc::channel(16);
+        let work = Work {
+            count_only: true,
+            _resource_guard: self.resource_guard.clone(),
+            config: self.config.clone(),
+            request,
+            cancel: cancel.clone(),
+            output,
+            status: self.status.clone(),
+            diagnostics: None,
+            submitted: Instant::now(),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            memory_pid: Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
+        };
+        self.engine
+            .worker
+            .try_send(work)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => LlmError::NativeBusy,
+                mpsc::TrySendError::Disconnected(_) => LlmError::NativeUnavailable,
+            })?;
+        let mut count = None;
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(LlmError::Cancelled),
+                result = tokio::time::timeout(self.config.output_timeout, receiver.recv()) => {
+                    result.map_err(|_| LlmError::NativeOutputTimeout)?
+                }
+            };
+            match next {
+                Some(WorkerOutput::Count(value)) => count = Some(value),
+                Some(WorkerOutput::Progress) => {}
+                Some(WorkerOutput::Finished(result)) => {
+                    result?;
+                    return count.map(Some).ok_or(LlmError::NativeUnavailable);
+                }
+                _ => return Err(LlmError::NativeUnavailable),
+            }
+        }
+    }
+
     async fn generate_stream(
         &self,
         request: GenerationRequest,
@@ -443,6 +504,7 @@ impl LlmProvider for NativeProvider {
         let (output, mut receiver) = async_mpsc::channel(16);
         let work = Work {
             _resource_guard: self.resource_guard.clone(),
+            count_only: false,
             config: self.config.clone(),
             request,
             cancel: cancel.clone(),
@@ -484,6 +546,7 @@ impl LlmProvider for NativeProvider {
                         }
                         yield Ok(text);
                     }
+                    Some(WorkerOutput::Count(_)) => { yield Err(LlmError::NativeUnavailable); break; }
                     Some(WorkerOutput::Finished(Ok(()))) => break,
                     Some(WorkerOutput::Finished(Err(error))) => { yield Err(error); break; }
                     None => { yield Err(LlmError::NativeUnavailable); break; }
@@ -496,10 +559,12 @@ impl LlmProvider for NativeProvider {
 enum WorkerOutput {
     Progress,
     Text(String),
+    Count(crate::PromptTokenCount),
     Finished(Result<(), LlmError>),
 }
 
 struct Work {
+    count_only: bool,
     _resource_guard: Option<Arc<dyn Send + Sync>>,
     config: NativeModelConfig,
     request: GenerationRequest,
@@ -572,6 +637,13 @@ trait EngineBackend: Send + 'static {
     }
     fn reusable(&self, _model: &Self::Model) -> bool {
         true
+    }
+    fn count(
+        &self,
+        _model: &Self::Model,
+        _work: &Work,
+    ) -> Result<crate::PromptTokenCount, LlmError> {
+        Err(LlmError::NativeUnavailable)
     }
     fn generate(
         &self,
@@ -775,7 +847,12 @@ fn execute<B: EngineBackend>(
     metrics.cpu_instruction_sets.push("sse2".into());
     #[cfg(target_arch = "aarch64")]
     metrics.cpu_instruction_sets.push("neon".into());
-    let result = backend.generate(model, work, metrics);
+    let result = if work.count_only {
+        let count = backend.count(model, work)?;
+        work.send(WorkerOutput::Count(count))
+    } else {
+        backend.generate(model, work, metrics)
+    };
     if (work.config.execution == ExecutionBackend::Cuda && metrics.cpu_backend != "cuda"
         || work.config.execution == ExecutionBackend::Avx2 && metrics.cpu_backend == "portable")
         && metrics.fallback_reasons.is_empty()

@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 pub type GenerationStream = Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send>>;
 pub type ProviderStream = GenerationStream;
 
+/// Exact prompt token count and effective model context limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PromptTokenCount {
+    pub prompt_tokens: usize,
+    pub context_limit: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GenerationSettings {
     pub context_window: usize,
@@ -62,6 +69,15 @@ pub trait LlmProvider: Send + Sync {
     fn endpoint_is_remote(&self) -> bool;
 
     async fn check_availability(&self) -> Result<ModelAvailability, LlmError>;
+
+    /// Counts the exact model-specific chat prompt, when the provider supports it.
+    async fn count_prompt_tokens(
+        &self,
+        _request: GenerationRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<Option<PromptTokenCount>, LlmError> {
+        Ok(None)
+    }
 
     async fn generate_stream(
         &self,

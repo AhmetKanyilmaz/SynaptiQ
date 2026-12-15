@@ -41,6 +41,7 @@ try {
     $stage = Join-Path $root 'apps/desktop/src-tauri/native-cpu'
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/rust-rag-cpu-avx2.exe') -Destination $stage -Force
+    & (Join-Path $PSScriptRoot 'verify-worker-protocol.ps1') -Worker (Join-Path $stage 'rust-rag-cpu-avx2.exe')
 } finally {
     foreach ($key in $savedEnv.Keys) {
         [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process')

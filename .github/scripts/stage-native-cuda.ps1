@@ -128,4 +128,5 @@ try {
         Copy-Item -LiteralPath $notice -Destination "$stage/$name" -Force
     }
     Copy-Item -LiteralPath $worker -Destination $stage -Force
+    & (Join-Path $PSScriptRoot 'verify-worker-protocol.ps1') -Worker (Join-Path $stage 'rust-rag-cuda.exe')
 } finally { Pop-Location }

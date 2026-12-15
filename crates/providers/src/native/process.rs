@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicU32;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -16,6 +16,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 enum Request {
     Load(PathBuf),
     LoadCuda(PathBuf, Option<u32>, usize, String, String),
+    Count {
+        request: GenerationRequest,
+        thinking: bool,
+    },
     Generate {
         request: GenerationRequest,
         threads: usize,
@@ -33,6 +37,7 @@ enum Reply {
     CudaLoaded(GpuMetrics),
     Stage(NativeStage),
     Progress,
+    Counted(Result<crate::PromptTokenCount, Failure>),
     Text(String),
     Done(Box<NativeMetrics>, Option<String>, Result<(), Failure>),
 }
@@ -105,6 +110,20 @@ fn protocol_preserves_utf8_and_rejects_oversized_frames() {
     let mut wire = Vec::new();
     send_frame(&mut wire, &Reply::Text(text.into())).unwrap();
     assert!(matches!(read_frame(&wire[..]).unwrap(), Reply::Text(decoded) if decoded == text));
+    let mut count_wire = Vec::new();
+    send_frame(
+        &mut count_wire,
+        &Reply::Counted(Ok(crate::PromptTokenCount {
+            prompt_tokens: 123,
+            context_limit: 4096,
+        })),
+    )
+    .unwrap();
+    assert!(
+        matches!(read_frame(&count_wire[..]).unwrap(), Reply::Counted(Ok(count))
+        if count.prompt_tokens == 123 && count.context_limit == 4096)
+    );
+    assert!(!matches!(Reply::Ready(1), Reply::Ready(PROTOCOL)));
     let header = (MAX_FRAME as u32 + 1).to_le_bytes();
     assert_eq!(
         read_frame::<Reply>(&header[..]).err().unwrap().kind(),
@@ -218,6 +237,20 @@ impl EngineBackend for AdaptiveCpu {
             Selected::Optimized(process) => process.lock().is_ok_and(|mut process| {
                 process.alive && matches!(process.child.try_wait(), Ok(None))
             }),
+        }
+    }
+
+    fn count(&self, model: &Model, work: &Work) -> Result<crate::PromptTokenCount, LlmError> {
+        match &model.inner {
+            Selected::Portable(model) => CpuBackend.count(model, work),
+            Selected::Optimized(process) => {
+                let mut process = process.lock().map_err(|_| LlmError::NativeUnavailable)?;
+                let result = process.count(work);
+                if result.is_err() {
+                    process.stop();
+                }
+                result
+            }
         }
     }
 
@@ -383,6 +416,17 @@ impl Process {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+        }
+    }
+
+    fn count(&mut self, work: &Work) -> Result<crate::PromptTokenCount, LlmError> {
+        self.send(Request::Count {
+            request: work.request.clone(),
+            thinking: work.config.thinking,
+        })?;
+        match self.receive(work)? {
+            Reply::Counted(result) => result.map_err(Into::into),
+            _ => Err(LlmError::NativeUnavailable),
         }
     }
 
@@ -595,6 +639,19 @@ pub(super) fn serve() -> io::Result<()> {
     }
     loop {
         let (request, config) = match input.recv() {
+            Ok(Request::Count { request, thinking }) => {
+                let result = llama::chat_tokens(&model, &request, thinking).map(|tokens| {
+                    crate::PromptTokenCount {
+                        prompt_tokens: tokens.len(),
+                        context_limit: request
+                            .settings
+                            .context_window
+                            .min(model.n_ctx_train() as usize),
+                    }
+                });
+                emit(Reply::Counted(result.map_err(Into::into)))?;
+                continue;
+            }
             Ok(Request::Generate {
                 request,
                 threads,
@@ -630,6 +687,7 @@ pub(super) fn serve() -> io::Result<()> {
             }
             let (output, mut receiver) = async_mpsc::channel(16);
             let work = Work {
+                count_only: false,
                 _resource_guard: None,
                 config,
                 request,
@@ -649,6 +707,7 @@ pub(super) fn serve() -> io::Result<()> {
                         let result = match item {
                             WorkerOutput::Progress => emit(Reply::Progress),
                             WorkerOutput::Text(text) => emit(Reply::Text(text)),
+                            WorkerOutput::Count(_) => break,
                             WorkerOutput::Finished(_) => break,
                         };
                         if result.is_err() {
