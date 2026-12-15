@@ -1,12 +1,17 @@
 # Building and releasing rust-rag
 
+SynaptiQ branding has received user review. The internal application identifier
+and storage locations are retained. A clean install, installed upgrade,
+installer runtime audits and artifact validation remain required before release.
+The build workflow is not a release publication.
+
 This document describes the continuous integration, packaging, and release
 infrastructure. It covers local builds, the GitHub Actions workflows, ONNX
 Runtime/FastEmbed requirements, and the limitations of the unsigned installers.
 
-GitHub Actions CI has passed. The first Windows packaging run failed at the
-runtime audit. The corrected package still needs a Windows workflow run and a
-clean-machine installation check.
+Prior Windows builds and runtime audits passed before the latest protocol and
+branding changes. The current revision needs a fresh Windows workflow and a
+clean-machine installation and upgrade check.
 
 ## Workflows
 
@@ -514,3 +519,39 @@ No tag was created and no release was published. To release later: bump the thre
 version files, run `Build installers` with `platforms: windows` first, then the
 **Release (draft)** workflow as described above.
 
+
+## Desktop v0.1.0 stabilization gate
+
+The Windows release remains blocked pending desktop acceptance. Keep the
+current app ID, storage paths, SQLite schema v3, pinned llama.cpp bindings,
+worker isolation, driver checks and all ONNX, AVX2, CUDA and MSVC audits.
+No installer or weights are produced by these acceptance tests.
+Protocol v2 requires freshly built matching CPU and CUDA workers. The local
+SM 7.5 validation worker is not a release artifact. Installer audits and
+cross-device validation must pass before shipping this protocol change.
+Structured-document acceptance also remains blocked. The plain extractor
+splits a synthetic barcode, complete invoice listing fails, and a financial
+answer can cite the wrong page. Coordinate grouping has only been exercised
+as a diagnostic on two synthetic layouts. See TESTING.md for the measurements.
+
+1. Test an in-place upgrade on a disposable copy of a populated profile.
+   Verify workspaces, titles, order, older citations, index membership,
+   external references, model settings, scope and restored attachments.
+   Changing scope or unregistering an external model must leave files intact.
+2. Test general chat without an index, then attach two documents, cancel
+   queued indexing, edit, retry and select sources from different answers.
+   Check Turkish and English, code copying, scrolling, restart, missing
+   evidence, missing GGUF recovery and model changes on CPU and CUDA.
+3. Recheck the 0.6B model for repetition and unsupported source markers.
+   The 11.4.1 debug command and isolated WebView2 checks passed with
+   Common Controls v6. Retest the installed UI and native file dialogs
+   on a clean system. Check the embedded v6 manifest and retain the
+   existing ONNX, MSVC, AVX2 and CUDA audits. Do not ship a private
+   comctl32.dll or the test harness.
+4. Save remote credentials through Windows Credential Manager and confirm
+   status after restart. The previous mock backend did not durably save
+   keys. A changed endpoint uses a different account. Re-enter the key
+   for that endpoint if necessary. Test only with explicit approval and
+   synthetic input. The reported Evren endpoint and model remain unverified.
+5. Keep the SynaptiQ branding transition separate. Do not infer a new
+   installer size or performance result from the earlier 11.3.1 package.

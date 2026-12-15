@@ -1,5 +1,9 @@
 # Architecture
 
+The in-progress SynaptiQ desktop branding changes the presentation layer and
+window title; the Tauri identifier and storage locations remain unchanged.
+Code highlighting renders tokens as React elements rather than raw HTML.
+
 ## Status
 
 Phase 2 adds local document extraction, normalization, content hashing, and
@@ -144,6 +148,88 @@ toolchain used for validation is Rust 1.100.1.
   streams inference in small batches and semantic search reads stored vectors
   row by row. No ANN or model-dependent performance tuning is implemented.
 
+## Desktop conversation modes and evidence (11.4)
+
+The application crate exposes `route_chat`, `general_stream` and
+`answer_stream`. Desktop IPC validates the workspace and the requested IDs,
+builds the route, and returns its effective scope to the caller. No routing
+model or network lookup is used.
+
+- General uses the configured provider with bounded history and an empty
+  citation map. No embedding model is acquired.
+- Document uses the shared workspace index. An attachment list defines the
+  scope for that request. Otherwise an explicit filename can replace a prior
+  scope. Removing an item from the scope leaves the library intact.
+- Automatic is the default. It recognizes attachments, workspace filenames,
+  document cues and related follow-ups. General questions can interrupt a
+  document discussion. Coding terms suppress implicit follow-up matches
+  such as “yazarak” after a PDF turn. Attachments, explicit filenames,
+  document cues and manual document mode still take precedence.
+  These are heuristics and users can override them.
+
+Full document mode considers one selected indexed document with at most 32
+chunks. It passes all indexed chunks in page order with distinct source IDs.
+The native worker counts the actual templated prompt using the loaded model,
+then the application reserves output tokens against the effective model and
+configured context limits. Automatic mode considers this path for exhaustive
+or summary requests and retains hybrid retrieval when the document does not
+fit. Providers without token counting cannot use explicit full document mode.
+PDF responses note that table layout and extraction completeness are unverified.
+Native token-limit warnings are stored in completed message text.
+
+The coordinate-grouping invoice diagnostic in the ingestion tests is not a
+production extraction route. It has been measured on two fictional layouts
+and does not validate financial cells or arbitrary PDF reading order. The
+current application does not have deterministic table enumeration or
+claim-to-page validation for structured records. Matching source identifiers
+alone does not establish that a financial claim is supported.
+
+The desktop shows a localized advisory for recognized Qwen3 0.6B filenames.
+A renamed GGUF may not match. The advisory never changes the model, adds
+citations or enables network access. Windows MSVC desktop-smoke builds
+explicitly request Common Controls v6 because the library test harness
+does not inherit the standard Tauri executable manifest.
+
+The latest question follows evidence and a bounded JSON history in one user
+message. The system message distinguishes instructions from untrusted content.
+History is limited to six completed turns. If the newest answer alone is too
+long, its prefix can still fit alongside its question. The application budgets
+UTF-8 bytes conservatively, reserves generation space, and leaves actual
+tokenization and the assistant prefix to the provider. Qwen3 non-thinking
+uses the embedded template's empty reasoning block.
+
+Filename matching folds Unicode, Turkish dotted and dotless I, accents, case
+and separators. Ambiguous matches require clarification. Scope is applied
+before ranking and independently of workspace membership checks. Semantic
+and lexical fusion remain the default for content questions. Cover metadata
+uses the beginning of a scoped document. Explicit page questions use only
+the requested page. Summaries sample indexed chunks in page order, including
+the beginning and end when space allows, and divide context between samples.
+Coverage is partial whenever any indexed text is omitted or truncated. Even
+full indexed coverage cannot establish that extraction captured every page.
+
+The existing schema v3 stores a backward-compatible user reference object
+in `messages.citations_json`. It contains the files sent with that turn plus
+the selected mode, route and active scope. Older user arrays including []
+remain readable. The same transaction writes the user turn and assistant
+placeholder. Retry and edit retain file associations. The UI restores scope
+from the latest sent turn. Unsent changes are drafts. Backup restoration
+accepts both shapes. No schema version, data directory or app ID change.
+
+Assistant references resolve against the exact prompt fragments. Unknown
+numeric markers are removed. When there are no valid markers, the panel can
+show supplied excerpts explicitly labelled as context only. Marker validity
+does not prove the truth of each generated claim. Diagnostic events carry
+the generation ID so related speed and backend metrics stay with the answer.
+
+Windows desktop credentials use the native keyring backend. Accounts are
+scoped to provider and a digest of the normalized endpoint. Saves verify
+read-back through a new entry. Connection tests use saved configuration and
+explicit consent. Compatible providers use a model list probe and streaming
+chat completion with the same bearer authentication. A successful list
+probe cannot guarantee permission for generation. The desktop does not
+claim secure persistence on platforms without a configured OS backend.
+
 ## LLM integration and grounded answers
 
 - `LlmProvider` is an async trait with a streaming generation interface and
@@ -155,7 +241,7 @@ toolchain used for validation is Rust 1.100.1.
   Ollama models that support a separate thinking field, rather than forwarding
   reasoning traces as answer text.
 - OpenAI, Gemini, Anthropic, and OpenAI-compatible endpoints use their
-  streaming APIs. Credentials are environment-only (`OPENAI_API_KEY`,
+  streaming APIs. CLI credentials are environment-only (`OPENAI_API_KEY`,
   `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and optionally
   `OPENAI_COMPATIBLE_API_KEY`). There is no implicit provider fallback. An
   explicitly chosen non-loopback provider receives the question and retrieved
@@ -172,8 +258,8 @@ toolchain used for validation is Rust 1.100.1.
   evidence to change provider configuration or invoke local tools.
 - Context is capped by both the configured budget and the configured provider
   context window, reserving tokens for the system instructions, question, and
-  requested output limit. The current estimator counts Unicode word-boundary
-  segments; it is approximate and may differ from the selected model tokenizer.
+  requested output limit. The application uses conservative UTF-8 byte bounds and truncates
+  excerpts at token or character boundaries.
 - Only exact source IDs present in the retrieved context are retained from
   generated citation markers. Unknown `[S<number>]` markers are removed.
   Returned citation filenames, page numbers, document/chunk IDs, and excerpts
@@ -182,7 +268,7 @@ toolchain used for validation is Rust 1.100.1.
   answer without invoking the LLM.
 - `ask` emits streamed text and citation details; `--json` emits a serialized
   `RagAnswer` with answer text, validated citations, and an
-  `insufficient_evidence` flag. `chat` maintains a bounded short conversation
+  `insufficient_evidence` flag. CLI `chat` maintains a bounded short conversation
   history but reruns retrieval for every turn.
 
 ## Desktop setup and model management
@@ -252,8 +338,8 @@ Hybrid Qwen3 templates support an explicit thinking switch. Reasoning blocks
 are filtered before streaming answer text or preserving citations. Partial
 UTF-8 sequences are retained across token boundaries.
 
-The desktop sends exact native greetings directly through the shared answer
-stream and skips retrieval. Document questions continue through the grounded
+The desktop sends general conversation directly through the shared answer
+stream for every provider and skips embedding retrieval. Document questions continue through the grounded
 pipeline. The native worker reports loading, context preparation, prompt
 evaluation, reasoning and generation separately. A cancellation check runs
 between bounded prompt batches and generation tokens. The stream can time
@@ -359,7 +445,7 @@ and UniFFI/C ABI bindings are planned in ROADMAP.md.
   workspace/conversation/message IDs rather than caller-supplied history;
   history is read from that conversation, capped to six recent turns and
   4,000 characters per question/answer. Retrieved evidence is freshly
-  generated for every turn and citation payloads are not added to model
+  generated for each document turn and citation payloads are not added to model
   history. Streaming text is persisted incrementally; startup recovery marks
   unfinished assistant messages interrupted. Retry/edit updates the selected
   user message and removes later turns transactionally.

@@ -119,6 +119,9 @@ implementation; model files are never downloaded automatically.
   delete, retry, and edit.
 - [x] Scope document membership, browsing, and both retrieval rankers to the
   active workspace without duplicating document vectors.
+- [x] Persist chat attachments per question, resolve full library filenames
+  within the active workspace and distinguish cited passages from uncited
+  prompt context. Verify both paths with local E5 and Qwen3-4B.
 - [x] Add workspace CRUD and switching, confirmation before deletion, bounded
   conversation history, and citation availability for removed sources.
 - [x] Add document search/filter/sort, source availability, preview, original
@@ -441,7 +444,85 @@ work on Windows. The native engine still requires its own installer check.
 
 Later work includes ARM64 CPU validation and separate Vulkan and Metal backends.
 
-### 11.4 — Stable Rust SDK
+### 11.4 — Desktop release stabilization
+
+- [x] Split general, document and automatic routing. Retain bounded history,
+  attachments, mode and document scope across sent turns and backup restore.
+- [x] Resolve workspace filenames, surface ambiguity, select cover and page
+  evidence, sample summaries and separate supplied context from citations.
+- [x] Enable native Windows credential storage, isolate endpoint credentials
+  and show saved-state, connection errors and generation-specific diagnostics.
+- [x] Exercise the existing 4B model on the real indexed PDF with CUDA in the
+  application library and verify cover surnames against the original excerpt.
+- [x] Validate real portable and CUDA provider cancellation, AVX2 attachment
+  grounding, and response-specific citation selection in the React tests.
+### 11.4.1 — Windows desktop stabilization
+
+- [x] Restore Common Controls v6 activation in the Windows smoke harness.
+  Verify PE exports, loader behavior, command events and credential isolation.
+- [x] Exercise offline WebView2 streaming, stop, conversation restore, PDF
+  cards and source links, filename routing, GGUF selection and AVX2/CUDA.
+- [x] Check multi-turn coding without retrieval, empty output handling and
+  the 0.6B prompt comparison. Recommend 4B for document analysis in EN/TR.
+- [x] Verify a legacy migration and v3 row preservation on a disposable copy.
+- [ ] Verify clean and upgrade installs, native file dialogs and persisted
+  settings and credentials across an installed upgrade.
+- [ ] Complete the pre-build gate for actual file selection, physical drag,
+  syntax highlighting, responsive visual review and idle memory measurement.
+  The isolated WebView, loopback provider and workspace test results are in
+  TESTING.md. Keep release readiness open until critical checks pass.
+- [ ] Improve small-model echo and inconsistent citations. Verify Evren
+  metadata and authenticated behavior only with explicit approval.
+- [ ] Diagnose exhaustive extraction from academic transcripts using local
+  PDF layout, retrieved evidence and real 4B model input. Verify complete
+  course and grade coverage without exposing student data.
+- [ ] Complete Phase 11.4.2 comparison against a visually verified PDF and
+  structured extraction. The full-context diagnostic and its limitations are
+  recorded in TESTING.md. Accuracy, completeness and citations remain to be
+  verified for structured documents.
+- [ ] Verify the first- and second-page record associations and evaluate
+  bounded page-level extraction and citations on anonymized fixtures.
+- [ ] Meet synthetic invoice acceptance. Fix barcode splitting, verify
+  row-to-price and quantity associations, exact totals and page citations,
+  and evaluate complete listings without inventing records. The current
+  failing fixture and CUDA comparisons are recorded in TESTING.md.
+- [x] Add native tokenizer preflight, protocol v2 and a bounded single-document
+  Full Context path with explicit mode and conservative automatic selection.
+  Native output-limit warnings are persisted with completed messages.
+- [x] Run local offline workspace, clippy, formatting and frontend regression
+  checks; verify protocol v2 handshakes and version 1 AVX2 fallback.
+- [ ] Complete interactive desktop acceptance and verify complex-document
+  accuracy; do not treat Full Context as a guarantee of table completeness.
+- [ ] Verify installer packaging and CI with protocol v2 workers. Structured
+  PDF extraction and invoice/transcript answer accuracy remain release blockers.
+- [ ] Prepare SynaptiQ branding as a separate release task with an explicit
+  compatibility plan for identifiers, storage and credentials.
+
+### 11.5 — SynaptiQ desktop branding (in progress)
+
+- [x] Introduce SynaptiQ vector identity, bilingual welcome actions and a
+  navy/teal token palette without changing the application identifier.
+- [x] Add language-aware code highlighting without rendering raw HTML.
+- [x] Add a chat-header model picker, evidence-driven source panel, grouped
+  history, welcome cards, compact workspace menu and Windows icon assets.
+- [x] Categorize settings, add accessible toggle styling, search and installed
+  filters to model libraries, and compact the chat for smaller windows.
+- [x] Configure the Windows executable, NSIS installer and uninstaller icon
+  inputs explicitly; visual taskbar and installed shortcut checks remain open.
+- [ ] Complete and visually review the requested document, model, settings
+  and performance screens, accessibility and real desktop interactions before
+  requesting design approval and proceeding to packaging.
+- [ ] Support switching among separately saved provider configurations in the
+  header. The existing settings model exposes only the active provider.
+
+### 11.6 — v0.1.0 release candidate validation
+
+- [x] Review accumulated changes and run local locked workspace and frontend checks.
+- [x] Reject staged AVX2 and CUDA workers unless their handshake reports protocol 2.
+- [ ] Validate CI artifacts, a clean Windows installation and a non-destructive
+  upgrade before requesting explicit release publication approval.
+
+### Future — Stable Rust SDK
 
 - [ ] Publish independently selectable document processing, embeddings,
   retrieval and inference components behind a documented Rust facade.

@@ -663,6 +663,28 @@ Provider tests passed 12 with two optional cases ignored. Desktop tests
 passed 26. The process restart used the Rust SDK example, not an installed
 Tauri window. Physical exFAT testing and installed GUI restart remain open.
 
+## PDF attachments and library retrieval
+
+On Windows x64, set `RUST_RAG_TEST_EMBEDDINGS` to an existing embedding
+cache, `RUST_RAG_TEST_GGUF` to a local Qwen3-4B Q4_K_M file and
+`RUST_RAG_TEST_AVX2` to a trusted AVX2 worker. Run
+`cargo test --offline --locked -p rust-rag-application --features native-smoke --test rag_pipeline offline_pdf_native_grounding -- --ignored --nocapture`.
+The test uses a temporary database and two generated one-page PDFs with
+different values. It requires no network or existing personal documents.
+
+Local E5 and Qwen3-4B returned ALDER-8642 with [S1] for the Turkish
+attachment summary, the attachment question and the Atlas.pdf filename
+question. Each citation resolved to the Atlas document ID, page 1 and the
+matching excerpt. The competing value PINE-9371 never appeared.
+
+For installed-app acceptance, attach a PDF from the composer, wait for
+indexing and check the filename before sending and after reopening the
+conversation. Retry the turn, then ask about a different indexed file by
+full name. Select a citation on the older answer and verify that its own
+excerpt opens. An answer without inline references should label supplied
+context separately. An unavailable named PDF should produce insufficient
+evidence without generating from unrelated documents.
+
 ## Phase 11.3.1 Windows CUDA
 
 Use an isolated CUDA target and a CPU-only benchmark executable. In an
@@ -773,3 +795,477 @@ passed 16 unit and 10 HTTP tests. Four application tests, six desktop
 settings tests and 28 frontend tests passed. These runs cover the Rust
 provider and frontend components separately. Installed end-to-end GUI
 and multi-architecture installer validation remain outstanding.
+
+## 11.4 desktop stabilization
+
+### Local acceptance on Windows x64
+
+The installed application and the Rust integration harness are separate
+acceptance targets. The latter used real local Qwen3 Q4_K_M weights, the
+existing AVX2/CUDA workers and multilingual-e5-small. The application test
+creates a temporary index from the supplied local Midas_Final.pdf. No user
+database is opened for writing and no model is downloaded.
+
+To repeat, set RUST_RAG_TEST_GGUF, RUST_RAG_TEST_AVX2, RUST_RAG_TEST_CUDA,
+RUST_RAG_TEST_EMBEDDINGS and RUST_RAG_TEST_PDF to trusted local paths. The
+embedding variable is the parent of the multilingual-e5-small cache.
+Run `cargo test --locked --offline -p rust-rag-application --features native-smoke --test rag_pipeline local_desktop_questions -- --ignored --nocapture`.
+The test assumes the supplied report's cover layout, derives the expected
+surnames from its author section and excludes the course supervisor.
+RUST_RAG_TEST_TEMPERATURE optionally overrides greedy decoding. Use 4096
+context, 160 output tokens for general chat and 512 for document answers.
+
+Before the fix both filename variants cited page 2 on AVX2. The baseline
+run was stopped after these two observations. The read-only index check
+found 21 chunks and four authors on page 1. Earlier stored turns included
+repeated answers and blank assistant messages. Neither EOS nor an absent
+assistant prefix was established as the cause of repetition. Both GGUFs
+declared qwen3, EOS 151645, no automatic BOS, and matching assistant and
+empty non-thinking prefixes.
+
+| Qwen3 4B, automatic CUDA, temperature 0 | Observed result |
+| --- | --- |
+| Seven general turns before indexing | All produced visible text without retrieval or source markers. The last recalled AI and the Python calculator. |
+| Filename, normalized title and follow-up | 4/4 cover surnames and page 1 on each, 79 generated tokens each. Inference totals 4739, 5046 and 5653 ms. |
+| First page | Page 1, 78 tokens, 6605 ms |
+| Partial summary | Cited pages 1, 5, 9, 17 and 21, 283 tokens, 16324 ms |
+| Project information question | Cited page 10, 288 tokens, 15301 ms |
+
+The successful 13-turn application run took 91.30 seconds. The checks
+verify answer presence, direct echo, citation membership, page association
+and cover surnames. They do not certify free-form factual quality, an exact
+50-word answer, executable calculator code or installed WebView behavior.
+The calculator reached the test cap. A shorter general prompt experiment
+echoed a 4B turn and was reverted. The author selector was subsequently
+generalized to the first ordered chunk for unpaginated formats.
+These timings are observations, not a controlled performance comparison.
+
+**Failed acceptance** — the managed 0.6B GGUF produced cover surnames but
+omitted validated author citations. Several general responses echoed the
+question under greedy decoding. A temperature 0.2 trial also failed. Keep
+the strict test and distinguish offered context from cited sources.
+
+### Regression and upgrade checks
+
+- Exercise application, desktop, model-management, providers and retrieval
+  with `cargo test --locked --offline` and the corresponding package flags.
+  Coverage includes legacy migration, old user arrays, reference object
+  backup/restore, workspace filters, repeat imports, moved Unicode paths,
+  answer cancellation and loopback model-list and chat-completion requests.
+- The isolated external 4B import matched the catalog and took 18775 ms,
+  with zero managed bytes. Unregistering left the external file intact.
+- `cargo test --locked --offline -p rust-rag-desktop --lib windows_credential_roundtrip -- --ignored`
+  verified a randomly generated, temporary credential through separate
+  Windows entries, endpoint isolation and removal. No live API call was made.
+- Frontend typecheck, ESLint and 33 Vitest tests passed. They include
+  composer attachment display, page excerpts, general/document overrides,
+  credential draft feedback, 401, duplicate-click protection and copying
+  Turkish code. Reopening a conversation restored its scope and attachment.
+  Selecting the older of two [S1] links switched to its own excerpt.
+  These are DOM tests with a mocked bridge.
+- The opt-in desktop command harness additionally needs RUST_RAG_TEST_SMALL.
+  Use `cargo test --locked --offline -p rust-rag-desktop --features desktop-smoke --lib offline_desktop_turns -- --ignored --nocapture`.
+  The test runtime uses temporary state and local hard links to the E5 cache.
+  It tests Tauri commands and events without a browser window.
+
+**Windows startup resolved in 11.4.1.** See the loader experiment below.
+The packaged installer still needs its own acceptance run.
+
+A missing external file formerly surfaced as a generic storage error during
+canonicalization. File absence, access denial and corrupt inventory now have
+separate error codes. The initial user incident had no matching retained log
+and its exact cause is unknown. Windows credential persistence previously
+used the mock keyring backend. The remote 401 itself cannot be attributed
+to any one cause without verified endpoint metadata and authorized testing.
+
+### Additional worker checks
+
+The ordinary locked offline test pass covered 111 tests across five Rust
+packages, with six opt-in checks skipped. The expanded desktop unit suite
+then passed 28 tests (one vault test ignored in that run). The Windows vault
+round trip also passed when run explicitly. The provider-level
+`local_gguf_smoke` passed with the 0.6B portable backend (47.95 s for the
+test) and full 4B CUDA offload (5.87 s). Both checked incremental UTF-8
+output, two-token enforcement, model reuse and cancellation after the first
+piece. Different models and overlapping work make the times unsuitable for
+a throughput comparison. Provider success does not validate the desktop
+command harness or the 0.6B model's multi-turn behavior.
+
+The two-file AVX2 regression initially returned insufficient evidence on
+a one-sentence document. An explicit single-passage summary instruction
+restored the correct value and page reference. English output on a Turkish
+summary request prompted a dedicated Turkish system instruction for
+explicit Turkish summaries.
+
+The final AVX2 run passed the three attachment and filename checks with
+ALDER-8642, [S1], the Atlas document ID and page 1. No PINE-9371 appeared.
+It quoted the English sentence then summarized it in Turkish. The last
+sentence was cut off at the test's 64-token cap. Source identity and
+content passed, but this is not a test of fluent completion at low budgets.
+The final application integration run reported 12 passes including AVX2,
+with the real 4B CUDA report test run separately. The CUDA report test
+also passed after broadening the cover selector to unpaginated documents.
+
+
+## 11.4.1 — Windows loader and desktop acceptance
+
+On Windows 10 build 19045 the original desktop-smoke lib test imported
+COMCTL32.dll!TaskDialogIndirect without an embedded Common Controls v6
+dependency. The System32 v5 export table lacked it and the AMD64 WinSxS
+v6 table included it. Inspect with link /dump /imports:comctl32.dll,
+link /dump /exports and mt.exe -inputresource:<exe>;#1. On a disposable
+copy, --list exited 0xc0000139. Adding just the v6 manifest with mt.exe
+changed that to exit 0 and 30 tests listed. The normal debug app and
+previously installed EXE already contained the dependency.
+
+The local build used the VS 2019 CMake generator, MSVC 14.44 Rust linker
+and installed VC runtime 14.50. No VS version swap or runtime replacement
+was needed. DirectML was present and no separate ONNX Runtime DLL import
+was observed. CUDA and cuBLAS imports were in the CUDA worker. No worker
+rebuild was required. With the local paths described above, run
+`cargo test --offline --locked -p rust-rag-desktop --features desktop-smoke --lib -- --include-ignored --nocapture`.
+All 30 passed in 36.45 s, including the temporary Windows credential,
+13 AVX2 text events, two CUDA document turns with 77 text events each
+and cancellation. The frontend passed typecheck, ESLint and 35 tests.
+The application pipeline passed 12 tests with two opt-in tests skipped.
+
+### Debug WebView2 observations
+
+An isolated app identifier and local Vite server were used with the existing
+E5 cache and workers. The offline QA run injected the file-drop event and
+substituted the native file picker result. The React controls, settings
+save, indexing, model generation, database and process restarts were real.
+The native dialogs and an installed release were not exercised.
+
+- Empty library, 4B automatic, CUDA. Greeting streamed at 37.05 tokens/s.
+  Dropping Midas_Final.pdf displayed an attachment on the sent turn.
+  Restart opened a blank chat. Reopening the original conversation restored
+  its card. The attachment, document mode and automatic filename requests
+  matched all four cover surnames and each link selected page 1 in the
+  source panel. Rates in order were 34.59, 42.84 and 40.47 tokens/s.
+- In a new automatic chat with the PDF indexed, request original assets,
+  then ask “Flappy Bird oyunu yap.” and “Kod yazarak yapsana.”, a Python
+  calculator, Rust Hello World and printing twice. No retrieval timings,
+  stored citations or source links occurred on those turns. Both Python
+  blocks parsed with ast.parse. Rust changed from one println! to two.
+  No generated program was executed. Stopping a story after visible text
+  left one cancelled reply. No test worker remained after closing the app.
+- Selecting external 4B automatic and 0.6B AVX2 persisted the settings.
+  The first automation attempt exceeded its nine-second save wait despite
+  a settings write. The rerun checked both the saved value and success UI.
+  After restart 0.6B repeated “Naber?” verbatim (26.20 tokens/s), then
+  answered the filename question with four surnames and a page 1 citation
+  (24.32 tokens/s). These are individual UI readings, not benchmarks.
+- AVX2 0.6B, greedy, context 4096 and 160 output tokens. With the same
+  system prompt compare bare user text against the empty-history JSON
+  wrapper. Both returned only “Naber?” in three tokens and both answered
+  “Yapay zeka nedir?”. Only the wrapped Rust request produced fn main.
+  Removing the wrapper is not a general fix. No empty output reproduced
+  in these six samples. The regression suite rejects blank and marker-only
+  output. Prior missing citations still count as a quality failure.
+
+### Upgrade and remote checks
+
+Set RUST_RAG_TEST_SNAPSHOT to a closed, checkpointed v3 database and run
+`cargo test --offline --locked -p rust-rag-retrieval --test retrieval -- legacy_database_migrates reopen_profile_snapshot --include-ignored`.
+Only a temporary copy is opened by Store. Both checks passed. SQLite
+integrity and row digests matched for seven tables including one workspace,
+one conversation, 32 messages, one document and 14 chunks. SHA-256 of the
+original database, settings and GGUF inventory remained unchanged. This
+checks v3 reopen and a synthetic legacy migration, not an NSIS upgrade.
+
+For Evren, first obtain the operator-confirmed HTTPS base URL, model ID
+and authorization for authenticated testing. Use an isolated profile,
+a dedicated test key entered only in Settings and no real documents.
+Save, restart, confirm saved status, then explicitly enable network access
+and check the connection. Record only the status and sanitized message.
+A 401 requires checking credentials and endpoint scope. Do not retry on
+other hosts. With separate consent for generation, send one synthetic
+general message. Remove only the test credential and restore offline mode.
+No authenticated service requests were made in this validation.
+
+### Transcript investigation, preliminary
+
+A locally indexed two-page academic transcript yielded two chunks. The
+first contained 2,023 UTF-8 bytes and the second 331. A heuristic counted
+42 and 4 course-code-like patterns, with grade-like patterns on 41 and 3
+of those lines respectively. These counts do not establish that names,
+grades, credits or reading order are correct. Six prior related responses
+contained no recognizable course codes, and another completed with empty
+text. The stored records do not show the complete model input.
+
+The document questions currently use semantic search unless identified as
+a summary, page or cover request. Default top-k is five. This particular
+document has only two chunks, so top-k alone does not explain the incident.
+The context builder uses a byte-conservative budget and can truncate selected
+evidence, but actual truncation for these requests has not been measured.
+PDF table extraction, source coverage, all six requested questions and real
+4B inference require further validation against the original PDF before a
+root cause or a fix can be confirmed. No student data is included here.
+
+Follow-up inspection found two previously persisted transcript follow-ups
+were routed as general chat even though the previous document scope was
+present. A routing regression failed before the fix and passed afterward.
+The fix recognizes explicit transcript references and scoped record-oriented
+follow-ups. It does not establish complete extraction.
+
+An opt-in local diagnostic indexed the existing transcript in temporary
+storage and ran the six questions through scoped hybrid retrieval using the
+existing 4B CUDA worker, context 4096, temperature zero and output limit 768.
+It prints only counts. In order, prompt token counts were 1694, 1701, 1692,
+1684, 1693 and 1690. The first produced 768 tokens and one citation with
+the correct document ID. The other five produced eight tokens each and
+returned insufficient evidence. The diagnostic itself passed, meaning it
+ran to completion, not that the answers passed acceptance. Visual comparison,
+row-level accuracy, prompt evidence coverage, the row-aware comparison,
+and an end-to-end retest of the routing change remain open.
+
+### 11.4.2 full-context diagnostic
+
+The same local diagnostic can bypass retrieval using RUST_RAG_TEST_FULL_ONLY.
+It passes both extracted pages with separate source markers directly to the
+same CUDA model and uses the same 4096 context, 768 output limit and zero
+temperature. The evidence is bounded before inference and is never printed.
+This is an experimental prompt, not the production evidence validator.
+For the six questions, actual total prompt token counts were 1529, 1524,
+1527, 1528, 1528 and 1525. Output token counts were 347, 768, 768, 768,
+467 and 21. Total times in milliseconds were 26752, 31462, 31635, 31988,
+23650 and 11899. Source markers for both pages appeared in the first answer,
+only the second page marker appeared in the sixth, and neither appeared in
+the other four. Marker presence is not citation accuracy. Three outputs
+hit the token limit. The test passed as a diagnostic, not a quality gate.
+
+The full-context and hybrid prompts differ, so this is not an isolated
+retrieval-only comparison. Accuracy, row relationships, original PDF visual
+comparison and the structured-extraction strategy remain unverified. No
+production full-context route has been enabled on this evidence.
+
+### 11.4.2 continued validation
+
+The existing PDF library's character-position callback produced 1,586
+non-whitespace characters on page 1 and 257 on page 2. A per-page character
+multiset comparison against indexed text found zero missing characters.
+This does not verify visual reading order, table cells, field associations
+or text painted as images. The optional `layout_probe` test reports only
+aggregate counts and requires an explicitly provided local document.
+
+The full-context test was then run with the production system instructions,
+JSON evidence format and the same six questions, model, 4096 context,
+temperature zero and 768 output tokens as the hybrid diagnostic. Actual
+prompt tokens were 1721, 1716, 1719, 1724, 1720 and 1717. Output tokens
+were 370, 768, 8, 8, 8 and 15. Times were 27457, 33886, 13195, 13211,
+13152 and 13322 ms. The diagnostic initially checked only the Turkish
+word for insufficient evidence. Its detector now also recognizes the
+internal marker; the earlier raw diagnostic flag must not be interpreted
+as a validated semantic result.
+
+For the second question only, the full-context output reserve was increased
+to 1500. The actual tokenizer reported 1716 input tokens and generation ended
+at 784 output tokens in 38366 ms. A provisional code-pattern comparison
+against the extracted text found 46 unique patterns in the text and 44 in
+the answer, all of which matched. The answer included the first page marker
+but not the second. These are pattern counts, not verified course precision,
+recall or citation correctness. Actual PDF ground truth and structured-row
+comparison remain open, as do grade, semester, credit and GPA validation.
+
+### Native tokenizer and bounded Full Context
+
+Protocol v2 counts the actual templated prompt using the cached model. Local
+portable and AVX2 tests used the existing 0.6B GGUF. The rebuilt SM 7.5 CUDA
+test worker used the existing 4B GGUF. Counted prompt length matched the
+subsequent generation diagnostic and the model was reused. The AVX2 test
+also counted an oversized 5013-token input and verified rejection.
+The CUDA worker rebuild used the existing local toolkit and cache, and took
+47 seconds. It is a local SM 7.5 test artifact, not a release worker.
+
+The application regression suite passed 13 tests, and the synthetic two-page
+fixture source-ID test passed. The isolated Tauri command harness passed with
+real workers and models. It exercised general chat, cancellation, a persisted
+two-token limit warning, explicit Full Context for ordinary, single-invoice,
+multi-invoice and synthetic transcript PDFs, refusal of an oversized PDF and
+automatic hybrid fallback. The fixture answers were not assessed for factual
+completeness or financial accuracy. Prior barcode and page-attribution
+limitations remain. Frontend typecheck, lint and 36 tests passed before the
+final option-label test change. Final installer packaging was not run.
+
+## 11.4.1 pre-build quality gate
+
+The isolated debug WebView profile had no indexed documents or embedding
+model for its initial general chat. Turkish knowledge, English conversation
+memory, Markdown table and list, and an original HTML/CSS/JavaScript game
+request produced visible output without citations. A 605-token code response
+streamed at 41.63 tokens/s on CUDA. Code blocks were displayed and copying
+was checked using a substituted clipboard. Syntax highlighting was absent.
+The generated program was not executed.
+
+On the same isolated profile, injected file-drop events indexed the real
+PDF and a small test document. Multiple attachment cards, indexing progress,
+invalid PDF feedback, restart persistence, missing evidence and source
+selection were observed. The PDF summary had citations to pages 1, 5 and 9,
+and each link selected the matching page. The Windows file picker opened,
+but automation did not complete a selection. Its end-to-end path remains
+unverified. The drag events were injected, not physical mouse dragging.
+
+Message editing, retry and cancellation were observed in WebView. The prior
+11.4.1 run checked a Python calculator, Rust Hello World, follow-up edits,
+external GGUF selection and AVX2/CUDA indicators. The 0.6B model repeated
+a question in prior tests and incorrectly answered a capital-city question
+in this gate. Its outputs are not a reliable general-knowledge benchmark.
+Portable 0.6B stopped at the configured eight-token limit at 4.11 tokens/s.
+With the CUDA worker absent, automatic selection reported workerMissing and
+used AVX2. Idle memory release was not measured conclusively.
+
+An isolated random credential persisted across a restart and was removed.
+A loopback mock checked consent refusal, loading, success, missing model and
+HTTP 401 feedback. No authenticated external request was made. Invalid
+endpoint and empty model settings were rejected. Provider timeout was covered
+by the Rust test, not by the desktop UI in this gate.
+
+Offline workspace checks and Clippy passed. Workspace tests passed 137 tests
+with seven ignored. The opt-in desktop harness passed 30 tests. Typecheck,
+ESLint and all 35 Vitest tests passed. The previous isolated database copy
+and synthetic legacy migration checks passed. Clean installation, installed
+upgrade, actual picker selection, physical drag, native clipboard contents,
+full responsive visual review, idle memory measurements and external API
+behavior remain to be verified before release.
+
+### Fictional invoice quality gate
+
+Run `tests/fixtures/make_invoices.py OUTPUT_DIRECTORY CHROME_EXECUTABLE`
+to create a one-page and a two-page fictional PDF plus a decimal ground-truth
+manifest. Each has 30 products and the multi-page file repeats its header.
+No PDFs, manifest or real customer data are checked in. The line-item
+arithmetic uses Python Decimal with half-up rounding. Expected subtotal,
+VAT and total are 4143.36, 417.92 and 4561.28.
+
+The ignored `synthetic_invoices` test is currently failing for both PDFs.
+The plain extractor inserted a space inside one of 30 barcodes. It retained
+the quantity and unit price on the same line for 30 of 30 items and contained
+the three stated totals. These checks do not verify all financial fields.
+The test-only coordinate grouping recovered 30 of 30 code/barcode pairs on
+the correct page for both PDFs. Its spacing threshold is experimental and
+is not enabled in production or validated on other document layouts.
+
+The two-page file was evaluated with the existing 4B CUDA worker, temperature
+zero, 4096 context and a 768-token output budget. All 12 hybrid questions
+ran. The complete product-table request returned insufficient evidence;
+the product-code/barcode request contained all 30 known codes and two
+citations. Code presence does not establish barcode or association accuracy.
+Full context and experimental coordinate-row inputs used equivalent system
+instructions and the same model settings. Both also returned insufficient
+evidence for the complete product-table request and contained all 30 known
+codes on the code/barcode request. The latter took approximately 31 seconds
+and 606 and 605 output tokens respectively.
+
+For full context, answers to subtotal, total and VAT questions contained the
+expected numbers. The VAT response used the page-one marker although the
+stated VAT total is on page two. With the coordinate-row input, both the
+grand-total and VAT answers used the page-one marker, and the subtotal used
+page two. Marker presence is not proof of a valid citation. Product/price,
+discount, barcode, VAT and quantity association accuracy, fabricated records
+and coverage have not been fully evaluated. No production financial parser
+or complete-list route was added. Invoice acceptance remains blocked.
+
+Subsequent repeat of the two-page code/barcode question checked each
+synthetic code and exact barcode on the same answer line. Hybrid and plain
+full-context responses each matched 29 of 30 pairs. Experimental positioned
+rows matched 30 of 30. All three responses contained 30 known product codes.
+The position-based method remains a diagnostic for these two layouts.
+
+A strict answer-line matcher recognizes a product only when its exact fixture
+name including its numeric suffix or its product code is present. With that
+limitation, the hybrid quantity answer recognized 30 rows and each contained
+the expected standalone quantity. The positioned-row answer also matched
+30. The plain full-context answer had no rows recognized by this strict
+matcher, which is not proof that its quantities were all incorrect.
+For the unit-price question the strict matcher recognized only two rows in
+each response. Both recognized hybrid and full-context rows contained the
+expected comma-formatted price. Neither of the two recognized positioned-row
+lines matched that strict price string. These are diagnostic counts, not
+complete precision, recall, or financial accuracy measurements.
+
+In a separate hybrid repeat of the three total questions, the invoice total
+and pre-VAT total responses contained the exact stated values. The VAT
+question returned insufficient evidence. Those string checks do not prove
+that the values were presented without contradictory values, nor that the
+associated citations support them.
+
+### 11.4.2A output limit warning
+
+The desktop displays and persists a localized warning when native diagnostics
+report `token_limit`. Remote-provider truncation is not detected by this event.
+See the native tokenizer and bounded Full Context validation above for the
+implemented path and its acceptance limits.
+
+### 11.4.2 final local validation
+
+- Offline locked workspace check, rustfmt, and clippy with warnings denied
+  passed. Workspace tests: 138 passed, 12 ignored. Two clippy warnings in
+  test initializers were corrected before the successful rerun.
+- TypeScript, ESLint and Vitest passed (36 tests in nine files).
+- Protocol handshakes confirmed version 2 for the locally rebuilt AVX2 and
+  CUDA workers. A real 0.6B inference test rejected a version 1 AVX2 worker
+  and completed using the portable fallback, including context-limit rejection.
+- Earlier local real-model checks confirmed matching tokenizer and inference
+  prompt counts, caching and cancellation; the CUDA worker tested locally is
+  SM 7.5 only. The desktop command harness exercised document modes and
+  persisted token-limit warnings; it is not a substitute for manual GUI testing.
+- The isolated debug desktop and local frontend were started for manual tests.
+  Installer packaging and a visual, interactive desktop acceptance remain to
+  be verified. Invoice and transcript accuracy and financial calculations are
+  not certified; complex tables and unsupported layouts remain limitations.
+
+### 11.5 branding work in progress
+
+Frontend typecheck, ESLint, 37 Vitest tests and the Vite production build
+passed after the initial branding changes. Vite reported a bundle-size warning.
+The first sandboxed Vitest attempt could not access the Vite configuration;
+the rerun with access succeeded. Syntax highlighting uses pinned highlight.js
+and renders a React tree without raw HTML; a regression test covers unsafe
+markup in code. Interactive visual acceptance and the complete requested
+redesign remain open.
+
+### 11.5 chat layout continuation
+
+TypeScript, ESLint, the Vite production build and 38 frontend tests passed.
+The source panel is checked for initially hidden and manually toggled states,
+and existing tests exercise source opening after generation and restoration.
+The model picker test checks installed-model filtering and external selection.
+The ICO contains 16, 24, 32, 48, 64, 128 and 256 pixel images; Windows PNG
+assets were regenerated. A local debug build and isolated application restart
+succeeded using existing worker binaries. No visual desktop inspection or
+interactive file-picker, streaming, resizing or backend switching validation
+was performed in this pass. Vite continues to report a large bundle warning.
+
+### 11.5 final polish validation
+
+Local TypeScript and ESLint checks passed. Vitest passed 39 tests, including
+settings category navigation, and the frontend production build succeeded.
+The current main JavaScript bundle is approximately 635 kB before gzip; Vite
+still emits its size warning. Syntax highlighting has not been lazy-loaded.
+The debug executable exposes a 32-pixel associated Windows icon; taskbar
+appearance, actual keyboard navigation, light/dark rendering and resizing
+still require visual manual review. Page counts are shown only when supplied
+by the existing document data. No new backend data source was introduced.
+
+### Windows icon configuration
+
+The Windows ICO has 16, 24, 32, 48, 64, 128 and 256 pixel entries. The bundle
+and NSIS installer/uninstaller settings point to the SynaptiQ icon assets.
+The exact icon appearance in the taskbar, installed shortcuts and actual
+installer remains a manual acceptance check; no installer was built here.
+The isolated Windows debug executable built successfully with these settings;
+its extracted 32-pixel icon was visually inspected and shows the SynaptiQ
+symbol. Frontend typecheck, ESLint and 39 Vitest tests passed. The existing
+vector is a reconstruction of the supplied reference, not an extracted
+original vector; visual equivalence requires user approval.
+
+### v0.1.0 local release gate
+
+The offline locked workspace check, Clippy with warnings denied, rustfmt and
+workspace test suite passed. Frontend typecheck, ESLint, 39 Vitest tests and
+the production build passed; Vite reports a 635 kB JavaScript bundle warning.
+The packaging handshake check accepted the locally built protocol 2 AVX2 and
+CUDA workers and rejected the previously staged protocol 1 AVX2 worker. The
+CUDA cache key includes worker sources and this check; changing either causes
+an exact cache miss. These checks do not validate the as-yet-unbuilt installer.
