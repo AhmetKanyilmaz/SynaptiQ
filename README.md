@@ -1,55 +1,169 @@
-﻿# SynaptiQ
+<div align="center">
 
-A Rust-based, local-first AI assistant for conversations, code and documents.
+<img src="apps/desktop/src-tauri/icons/128x128.png" alt="SynaptiQ logosu" width="96"/>
 
-[Türkçe](README.tr.md) · [Architecture](ARCHITECTURE.md) · [Testing](TESTING.md) · [Build and release](RELEASE.md)
+# SynaptiQ
 
-SynaptiQ runs GGUF language models locally without requiring Ollama or a separate server. The Windows desktop application supports portable CPU, AVX2 and NVIDIA CUDA inference, streaming and cancellation. You can explicitly download a model or import an existing GGUF file; model weights are not bundled.
+**Kendi cihazınızda çalışan kişisel yapay zekânız.**
 
-Use general chat for conversation and code, or index documents and ask questions using hybrid retrieval and source citations. Full Context can include a suitable selected document after tokenizer-based budget checks. Conversation history, attachments and workspaces are stored locally. Offline inference is supported after model setup; downloads and remote APIs, including OpenAI-compatible providers, are optional. Windows provider credentials use Credential Manager.
+Rust tabanlı, yerel öncelikli yapay zekâ asistanı — sohbet, kod ve belgeler tek bir masaüstü uygulamasında.
 
-Complex PDF tables, transcripts and invoices can be incomplete or contain incorrect field associations. Verify important answers against their cited sources: Full Context does not guarantee exhaustive extraction or financial accuracy. See [TESTING.md](TESTING.md).
+[Kurulum](#kurulum) · [Özellikler](#öne-çıkan-özellikler) · [Kullanım rehberi](#kullanım-rehberi) · [Performans](#performans) · [SDK vizyonu](#sdk-vizyonu) · [English](README.en.md)
 
-## Architecture
+[![Rust](https://img.shields.io/badge/Rust-2024-orange)](https://www.rust-lang.org/)
+[![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app/)
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/AhmetKanyilmaz/rust-rag/releases)
+[![CI](https://github.com/AhmetKanyilmaz/rust-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/AhmetKanyilmaz/rust-rag/actions/workflows/ci.yml)
+[![Lisans](https://img.shields.io/badge/Lisans-Apache%202.0-218B82)](LICENSE)
+
+</div>
+
+![SynaptiQ karşılama ekranı: belge ekle, kod yaz, öğren ve verileri incele](docs/screenshots/welcome.webp)
+
+## SynaptiQ nedir?
+
+SynaptiQ, büyük dil modellerini kendi bilgisayarınızda çalıştırmanıza ve belgelerinizle doğal dilde konuşmanıza olanak sağlayan açık kaynaklı bir masaüstü uygulamasıdır. Rust ile geliştirilen yapay zekâ çekirdeği; yerel model çıkarımını, belge işleme, arama ve kaynak gösterme özellikleriyle bir araya getirir.
+
+Ollama veya ayrı bir sunucu kurmanız gerekmez. İsterseniz doğrudan bir GGUF modeliyle çevrimdışı çalışabilir, isterseniz kendi API anahtarınızı kullanarak uzak bir yapay zekâ sağlayıcısına bağlanabilirsiniz.
+
+## Öne çıkan özellikler
+
+| Özellik | Açıklama |
+| --- | --- |
+| **Yerel yapay zekâ** | GGUF modellerini yerel llama.cpp motoruyla çalıştırma, akışlı yanıtlar ve üretimi durdurma. |
+| **GPU hızlandırma** | NVIDIA CUDA, AVX2 ve taşınabilir CPU motorları; otomatik motor seçimi ve CPU'ya kontrollü geri dönüş. |
+| **Belge ile sohbet (RAG)** | PDF, DOCX, TXT ve Markdown belgelerini indeksleme; anlamsal arama, BM25 ve kaynak atıfları. |
+| **Tam bağlam (Full Context)** | Bağlam bütçesine sığan seçili belgeleri bütün olarak modele sunma. |
+| **Genel sohbet ve kod** | Belge gerektirmeyen sohbet, çok turlu konuşmalar, Markdown tabloları ve renklendirilmiş kod blokları. |
+| **Model yönetimi** | Model indirme ve mevcut GGUF dosyalarını içe aktarma; E5 ve BGE-M3 gömme modeli seçenekleri. |
+| **Donanıma duyarlı ayarlar** | RAM, CPU ve GPU bilgileri, performans profilleri, GPU katmanları ve anlık çıkarım metrikleri. |
+| **Yerel veri ve isteğe bağlı API** | Yerel sohbet geçmişi ve belge kütüphanesi; açık onayla OpenAI uyumlu sağlayıcı veya Ollama kullanımı. |
+| **Türkçe ve İngilizce** | İki dilde arayüz, açık ve koyu tema. |
+
+## Kurulum
+
+### Windows x64
+
+- [GitHub Releases](https://github.com/AhmetKanyilmaz/rust-rag/releases) sayfasından yayımlanan sürümleri takip edebilirsiniz.
+- İlk v0.1.0 kurulum paketi, [başarılı Windows NSIS derlemesinde](https://github.com/AhmetKanyilmaz/rust-rag/actions/runs/49559261113) oluşturulmuştur. Release yayımlanana kadar GitHub hesabınızla giriş yaparak çalışmanın **Artifacts** bölümündeki `rust-rag-windows-x64-nsis` arşivini indirebilirsiniz (Actions arşivleri süreli saklanır).
+
+1. ZIP arşivini açın ve içindeki `-setup.exe` dosyasını çalıştırın.
+2. SynaptiQ'yu açıp **Modeller** ekranından bir model indirin veya bilgisayarınızdaki GGUF dosyasını seçin.
+3. **Yeni sohbet** ile başlayın. Belge araması kullanacaksanız ayrıca bir gömme modeli indirin.
+
+**Son kullanıcı için Rust, Node.js, Python, Ollama veya CUDA Toolkit kurulumu gerekmez.** NVIDIA CUDA kullanımı için uyumlu bir NVIDIA sürücüsü yeterlidir; GPU olmadan da CPU motoruyla çalışabilirsiniz. Model ağırlıkları kurulum paketine dahil değildir. İlk model indirmeleri internet bağlantısı gerektirir; yerel model kurulumu sonrasında çevrimdışı kullanım mümkündür.
+
+## Kullanım rehberi
+
+### 1. Genel sohbet ve kod üretimi
+
+Sol üstteki **Yeni sohbet** düğmesiyle bir konuşma açın. Sohbet başlığından model seçebilir, mesaj alanından soru sorabilir veya bir programlama örneği ürettirebilirsiniz. **Otomatik** mod, genel sohbet ve belge sorguları arasında uygun yolu seçer; genel sohbet için belge eklemek gerekmez.
+
+![Qwen3 4B ile yerel İngilizce sohbet ve CUDA hız göstergesi](docs/screenshots/local-chat.webp)
+
+*Gerçek uygulamada Qwen3 4B ile yapılan bir sohbet: CUDA üretim göstergesinde 45,16 token/sn ölçülmüş tekil yanıt.*
+
+### 2. Belgeleri ekleyin ve yönetin
+
+Sol menüden **Belgeler** bölümüne girin. **Belge ekle** düğmesiyle PDF, DOCX, TXT veya Markdown dosyalarını içe aktarın. İndekslenen belgeler kütüphanede görünür; arayabilir, yeniden indeksleyebilir veya silebilirsiniz.
+
+![SynaptiQ belge kütüphanesi ve indekslenmiş PDF dosyaları](docs/screenshots/document-library.webp)
+
+### 3. Belgelerinizle konuşun ve kaynakları inceleyin
+
+Yeni bir sohbette dosya ekleyin veya **Kitaplıktan belge seç** menüsünden ilgili belgeyi seçin. Belge içeriğiyle ilgili bir soru sorun. Yanıttaki `[S1]` gibi kaynak işaretleri ve sağdaki **Kaynaklar** paneli ilgili belge parçalarını ve sayfa bilgilerini incelemeyi sağlar.
+
+![PDF belgesinden soruya yanıt ve sayfa kaynaklı atıf](docs/screenshots/document-citations.webp)
+
+Satış faturaları gibi iş belgeleri üzerinde de soru sorabilir, yanıtta kullanılan sayfa kaynaklarını inceleyebilirsiniz. Aşağıdaki örnek yalnızca yüklenen fatura belgesindeki KDV oranını sorgular.
+
+![Fatura PDF sorgusu ve üç ayrı kaynak kartı](docs/screenshots/invoice-citations.webp)
+
+### 4. Yerel model ve çalışma motoru seçin
+
+**Ayarlar → Yapay zekâ modelleri** bölümünde **Cihaz içi model (GGUF)** sağlayıcısını seçin. Mevcut model dosyanızı açın veya model kütüphanesinden bir model indirin. Çalıştırma motoru olarak Otomatik, CPU portable, CPU AVX2 veya NVIDIA CUDA seçeneklerini kullanabilirsiniz. İsteğe bağlı GPU katmanı, CPU iş parçacığı ve bağlam ayarlarını düzenleyip ayarları kaydedin.
+
+![Yerel GGUF modeli ve NVIDIA CUDA çalışma motoru ayarları](docs/screenshots/model-settings.webp)
+
+Uzak bir API kullanmak isterseniz sağlayıcı ayarlarından uyumlu uç nokta, model adı ve kendi API anahtarınızı tanımlayabilirsiniz.
+
+### 5. Donanımınıza göre optimize edin
+
+**Ayarlar → Performans** bölümünden algılanan CPU, RAM, GPU ve disk bilgilerini inceleyin. Ekonomik, Dengeli, Performans veya Özel profili seçerek donanımınıza uygun ayarları uygulayın.
+
+![Donanım algılama ve dört performans profili](docs/screenshots/performance.webp)
+
+### 6. Belge aramasını yapılandırın
+
+**Ayarlar → Belge işleme** bölümünden gömme modelini ve getirilecek kaynak sayısını (top-k) düzenleyin. Gömme modeli, belgeleri sayısal temsillere dönüştürerek sorunuzla anlam bakımından ilgili içeriklerin bulunmasını sağlar.
+
+![BGE-M3 gömme modeli ve top-k ayarı](docs/screenshots/embeddings.webp)
+
+## Performans
+
+SynaptiQ'nun yerel çıkarım motoru, Intel Core i5-10300H, 16 GB RAM ve NVIDIA GTX 1650 (4 GB VRAM) bulunan bir Windows dizüstü bilgisayarda test edildi.
+
+Qwen3 Q4_K_M modelleriyle 200 tokenlık üretim testlerinde, her yapılandırma için beş sıcak koşunun medyanı:
+
+| Model | Portable CPU | AVX2 CPU | Tam NVIDIA CUDA |
+| --- | ---: | ---: | ---: |
+| Qwen3 0.6B | 3,75 token/sn | 33,36 token/sn | **136,40 token/sn** |
+| Qwen3 4B | 0,66 token/sn | 6,56 token/sn | **41,95 token/sn** |
+
+Qwen3 4B'nin 37/37 katmanı GPU üzerinde çalıştırıldığında toplam ölçülen tepe VRAM **3068 MiB**, sıcak ilk görünür metin süresi medyanı **474 ms** oldu. Aynı testte AVX2'ye kıyasla yaklaşık **6,4 kat** üretim hızı elde edildi.
+
+Sonuçlar belirtilen donanım, model ve test koşullarına aittir. Ayrıntılı yöntem ve ölçümler: [TESTING.md](TESTING.md).
+
+## Teknik mimari
 
 ```mermaid
 flowchart LR
-  UI[React and Tauri desktop] --> APP[Rust application]
-  APP --> DOC[Document processing]
-  DOC --> RAG[Local embeddings and hybrid retrieval]
-  APP --> RAG
-  APP --> LLM[Inference providers]
-  LLM --> CPU[Portable and AVX2 CPU]
-  LLM --> GPU[Isolated CUDA worker]
-  LLM --> API[Optional remote API]
-  APP --> DATA[Local workspaces and conversations]
+    UI["React + TypeScript / Tauri 2"] --> CORE["Rust uygulama çekirdeği"]
+    CORE --> DOC["Belge işleme"]
+    DOC --> EMB["FastEmbed / ONNX"]
+    EMB --> DB["SQLite + FTS5"]
+    CORE --> SEARCH["BM25 + kosinüs / RRF"]
+    DB --> SEARCH
+    SEARCH --> CTX["Bağlam ve kaynaklar"]
+    CTX --> LLM["Yerel çıkarım / llama.cpp"]
+    CORE --> LLM
+    LLM --> CPU["Portable / AVX2"]
+    LLM --> GPU["NVIDIA CUDA"]
+    CORE --> API["İsteğe bağlı uzak API"]
 ```
 
-The Rust core is independent of Tauri. SDK bindings are planned, not included.
+| Katman | Teknoloji |
+| --- | --- |
+| Çekirdek ve eşzamanlılık | Rust, Tokio |
+| Masaüstü | Tauri 2, React, TypeScript |
+| Yerel model çıkarımı | llama.cpp, GGUF, CPU/AVX2/CUDA |
+| Belge indeksleme | FastEmbed, ONNX Runtime, multilingual E5, BGE-M3 |
+| Arama ve veri | SQLite, FTS5, BM25, vektör benzerliği, Reciprocal Rank Fusion |
+| Dağıtım | GitHub Actions, NSIS, Windows x64 |
 
-## Installation and usage
+Ayrıntılar: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Windows x64 is the primary target. A single NSIS installer is planned; no release has been published yet. An NVIDIA driver is required for CUDA; users do not need the CUDA Toolkit. CPU-only operation requires no GPU. The tested laptop had 16 GB RAM and a GTX 1650 with 4 GB VRAM; model, context and available memory determine actual requirements.
+## SDK vizyonu
 
-After installation, select or explicitly download a GGUF model and an embedding model for document search. Add files, wait for indexing, and use document or automatic chat mode. Click citations to inspect available evidence. General chat does not require document retrieval. Initial downloads need network access; local inference can run offline afterwards.
+SynaptiQ yalnızca bir masaüstü asistanı olarak değil, farklı uygulamalara gömülebilen bir **yerel yapay zekâ motoru** olma hedefiyle geliştiriliyor. Rust çekirdeği masaüstü arayüzünden bağımsızdır; bu mimari gelecekte geliştiricilerin kendi uygulamalarına aynı yetenekleri taşıyabilmesi için temel oluşturuyor.
 
-## Measured performance
+Planlanan geliştirmeler:
 
-On Intel i5-10300H, 16 GB RAM and GTX 1650 4 GB with Qwen3-4B-Q4_K_M, recorded warm provider medians were:
+- Belge işleme, gömme, arama ve çıkarım bileşenlerini sunan kararlı bir **Rust SDK**.
+- Android (Kotlin) ve iOS (Swift) uygulamalarına ARM64 üzerinde yerel yapay zekâ entegrasyonu.
+- C ABI üzerinden Dart/Flutter ve C# gibi farklı uygulama ekosistemleri için bağlantılar.
+- Mobil ve gömülü cihazlara uygun model yönetimi, bellek bütçeleri ve çalışma zamanı optimizasyonları.
+- ERP, stok ve satış yönetimi, kurumsal doküman arama ve diğer uygulamalarda çevrimdışı yapay zekâ özelliklerinin doğrudan kullanılabilmesi.
 
-| Backend | Generation | First visible text |
-| --- | ---: | ---: |
-| Portable CPU | 0.66 tokens/s | 71.10 s |
-| AVX2 CPU | 6.56 tokens/s | 2.95 s |
-| CUDA, 37/37 layers | 41.95 tokens/s | 0.47 s |
+Bunlar gelecek sürümler için planlanan çalışmalardır. Güncel yol haritası: [ROADMAP.md](ROADMAP.md).
 
-These results depend on hardware and workload and are not a controlled comparison with other products. See [TESTING.md](TESTING.md) for methodology, variation, memory and cancellation measurements.
+## Geliştiriciler için
 
-## Building from source
+Kaynak koddan çalıştırmak için Rust, Node.js/npm, CMake, C++ araç zinciri ve libclang gerekir. Windows CUDA derleme gereksinimleri ve paketleme adımları [RELEASE.md](RELEASE.md) dosyasındadır.
 
-Developers need Rust 2024, Cargo, Node.js/npm, CMake, C++ and libclang. Windows builds need compatible MSVC; the CUDA worker uses the pinned CUDA 12.8 toolchain described in [RELEASE.md](RELEASE.md). CUDA SDKs are not required for CPU-only builds. End users do not need these development tools.
-
-```powershell
+```bash
+git clone https://github.com/AhmetKanyilmaz/rust-rag.git
+cd rust-rag
 cargo check --workspace --locked
 cargo test --workspace --locked
 cd apps/desktop
@@ -59,8 +173,12 @@ npm test
 npm run tauri -- dev
 ```
 
-Native runtime staging, installer builds and audits require the additional steps in [RELEASE.md](RELEASE.md).
+[Mimari](ARCHITECTURE.md) · [Testler](TESTING.md) · [Derleme ve dağıtım](RELEASE.md) · [Yol haritası](ROADMAP.md)
 
-## Licenses
+## Katkı ve lisans
 
-The project is [Apache-2.0](LICENSE). Native inference notices are in [native-inference.txt](apps/desktop/src-tauri/licenses/native-inference.txt); NVIDIA runtime notices accompany the CUDA package. Model licenses are separate and must be reviewed before use or redistribution.
+Hata bildirimleri ve öneriler için [Issues](https://github.com/AhmetKanyilmaz/rust-rag/issues) bölümünü kullanabilirsiniz.
+
+SynaptiQ [Apache-2.0](LICENSE) lisansı ile geliştirilmektedir. Native çıkarım bileşenlerinin bildirimleri [native-inference.txt](apps/desktop/src-tauri/licenses/native-inference.txt) dosyasında yer alır; model lisansları ayrıca geçerlidir.
+
+**Geliştirici:** [Ahmet Emirhan Kanyılmaz](https://github.com/AhmetKanyilmaz)

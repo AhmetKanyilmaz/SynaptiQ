@@ -519,6 +519,8 @@ Later work includes ARM64 CPU validation and separate Vulkan and Metal backends.
 
 - [x] Review accumulated changes and run local locked workspace and frontend checks.
 - [x] Reject staged AVX2 and CUDA workers unless their handshake reports protocol 2.
+- [x] Publish Turkish-first illustrated product documentation with eight
+  authentic desktop screenshots, a usage guide, and the future SDK vision.
 - [ ] Validate CI artifacts, a clean Windows installation and a non-destructive
   upgrade before requesting explicit release publication approval.
 
