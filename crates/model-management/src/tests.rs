@@ -57,7 +57,7 @@ fn offline_consent_disk_budget_and_traversal_precede_network() {
 #[test]
 fn external_reference_is_durable_and_leased_without_copy_or_delete() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("example.gguf");
+    let path = root.path().join("Örnek dosya.gguf");
     let open = || ModelManager::open(root.path(), options(root.path()));
     let manager = open().unwrap();
     assert!(matches!(open(), Err(ModelError::Busy)));
@@ -81,6 +81,10 @@ fn external_reference_is_durable_and_leased_without_copy_or_delete() {
     manager.import(&path).unwrap();
     fs::rename(&path, root.path().join("moved.gguf")).unwrap();
     assert_eq!(manager.model(&model.id).unwrap().state, ModelState::Missing);
+    assert!(matches!(manager.lease(&path), Err(ModelError::Missing)));
+    let moved = root.path().join("moved.gguf");
+    manager.import(&moved).unwrap();
+    assert!(manager.lease(&moved).is_ok());
 }
 
 fn stage(manager: &ModelManager, bytes: &[u8], expected: &[u8]) -> String {

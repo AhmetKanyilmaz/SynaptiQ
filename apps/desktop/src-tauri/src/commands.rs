@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use rust_rag_application::{
-    AnswerEvent, ChatTurn, Citation, RagAnswer, RagOptions, answer_stream, greeting_stream,
-    is_greeting,
+    AnswerEvent, ChatMode, ChatTurn, Citation, DocumentProcessing, RagAnswer, RagOptions,
+    answer_stream, general_stream, route_chat,
 };
 use rust_rag_ingestion::{IngestionConfig, ingest_bytes, ingest_file};
 use rust_rag_providers::native::{NativeModelConfig, NativeStage};
@@ -108,6 +108,10 @@ impl From<rust_rag_retrieval::ConversationSummary> for ConversationSummary {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationMessage {
+    #[serde(default)]
+    pub chat: Option<TurnScope>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub id: String,
     pub conversation_id: String,
     pub position: usize,
@@ -235,6 +239,7 @@ pub enum IndexStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexFileResult {
+    pub file_size: u64,
     pub filename: String,
     pub document_id: Option<String>,
     pub chunks: usize,
@@ -256,6 +261,14 @@ struct IndexProgress {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRequest {
+    #[serde(default)]
+    pub mode: ChatMode,
+    #[serde(default)]
+    pub scope_ids: Vec<String>,
+    #[serde(default)]
+    pub previous_document: bool,
+    #[serde(default)]
+    pub document_ids: Vec<String>,
     pub generation_id: String,
     pub workspace_id: String,
     pub conversation_id: String,
@@ -288,7 +301,46 @@ struct RagAnswerPayload {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    #[serde(default)]
+    pub file_size: u64,
+    pub document_id: String,
+    pub filename: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnScope {
+    mode: ChatMode,
+    documents: bool,
+    scope: Vec<Attachment>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum TurnReferences {
+    Current {
+        attachments: Vec<Attachment>,
+        chat: TurnScope,
+    },
+    Legacy(Vec<Attachment>),
+}
+
+fn references_json(
+    attachments: Vec<Attachment>,
+    chat: Option<TurnScope>,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&match chat {
+        Some(chat) => TurnReferences::Current { attachments, chat },
+        None => TurnReferences::Legacy(attachments),
+    })
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CitationPayload {
+    #[serde(default)]
+    pub context_only: bool,
     pub source_id: String,
     pub document_id: String,
     pub chunk_id: String,
@@ -301,12 +353,18 @@ pub struct CitationPayload {
 
 impl From<RagAnswer> for RagAnswerPayload {
     fn from(answer: RagAnswer) -> Self {
+        let context_only = answer.citations.is_empty();
+        let sources = if context_only {
+            answer.context_sources
+        } else {
+            answer.citations
+        };
         Self {
             answer: answer.answer,
-            citations: answer
-                .citations
+            citations: sources
                 .into_iter()
                 .map(|citation: Citation| CitationPayload {
+                    context_only,
                     source_id: citation.source_id,
                     document_id: citation.document_id,
                     chunk_id: citation.chunk_id,
@@ -334,8 +392,9 @@ pub struct DocumentPreviewChunk {
 pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsResponse, String> {
     let settings = settings_lock(&state)?.clone();
     let provider = settings.provider_kind()?;
+    let endpoint = settings.endpoint.clone();
     let (api_key_configured, credential_store_error) =
-        tauri::async_runtime::spawn_blocking(move || credential_status(provider))
+        tauri::async_runtime::spawn_blocking(move || credential_status(provider, &endpoint))
             .await
             .map_err(|_| "credential status worker failed".to_owned())?;
     Ok(SettingsResponse {
@@ -388,7 +447,7 @@ pub async fn save_settings(
     let settings_to_save = settings.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(api_key) = api_key {
-            settings::store_api_key(provider, &api_key)?;
+            settings::store_api_key(provider, &settings_to_save.endpoint, &api_key)?;
         }
         settings::save(&settings_path, &settings_to_save)
     })
@@ -420,8 +479,9 @@ pub async fn save_settings(
     {
         state.set_embedding_batch_size(batch_size);
     }
+    let endpoint = settings.endpoint.clone();
     let (api_key_configured, credential_store_error) =
-        tauri::async_runtime::spawn_blocking(move || credential_status(provider))
+        tauri::async_runtime::spawn_blocking(move || credential_status(provider, &endpoint))
             .await
             .map_err(|_| "credential status worker failed".to_owned())?;
     Ok(SettingsResponse {
@@ -433,13 +493,16 @@ pub async fn save_settings(
 
 #[tauri::command]
 pub async fn remove_api_key(state: State<'_, AppState>) -> Result<(), String> {
-    let provider = settings_lock(&state)?.provider_kind()?;
+    let saved = settings_lock(&state)?.clone();
+    let provider = saved.provider_kind()?;
     if provider.is_local() {
         return Err("local providers do not use a remote API key".to_owned());
     }
-    tauri::async_runtime::spawn_blocking(move || settings::remove_api_key(provider))
-        .await
-        .map_err(|_| "credential removal worker failed".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        settings::remove_api_key(provider, &saved.endpoint)
+    })
+    .await
+    .map_err(|_| "credential removal worker failed".to_owned())?
 }
 
 #[tauri::command]
@@ -801,6 +864,16 @@ pub async fn export_conversation(
                 "Assistant"
             };
             markdown.push_str(&format!("## {heading}\n\n{}\n\n", message.content));
+            for file in message.attachments {
+                markdown.push_str(&format!("- {}\n", file.filename));
+            }
+            if message
+                .citations
+                .first()
+                .is_some_and(|source| source.context_only)
+            {
+                markdown.push_str("Context excerpts (no inline citation)\n\n");
+            }
             for citation in message.citations {
                 let page = citation
                     .page_number
@@ -954,8 +1027,8 @@ pub async fn preview_workspace_document(
 }
 
 #[tauri::command]
-pub async fn index_documents(
-    app: AppHandle,
+pub async fn index_documents<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     request_id: String,
     workspace_id: String,
@@ -1059,8 +1132,10 @@ pub async fn open_original_document(
         .as_deref()
         .ok_or_else(|| "original file location is unavailable; import the file again".to_owned())?;
     validate_document_path(Path::new(path))?;
+    validated_document_extension(&file_name(Path::new(path))?)?;
     let canonical = fs::canonicalize(path)
         .map_err(|_| "original file could not be located; it may have moved".to_owned())?;
+    validated_document_extension(&file_name(&canonical)?)?;
     open_with_system_handler(&canonical)
 }
 
@@ -1546,7 +1621,7 @@ pub async fn check_provider(
     confirm_remote: bool,
 ) -> Result<ProviderStatus, String> {
     let settings = settings_lock(&state)?.clone();
-    let provider = create_provider(&settings, &state, None)?;
+    let provider = create_provider::<tauri::Wry>(&settings, &state, None)?;
     authorize_endpoint(
         provider.endpoint_is_remote(),
         settings.offline_mode,
@@ -1602,11 +1677,11 @@ pub struct ProviderStatus {
 }
 
 #[tauri::command]
-pub async fn start_chat(
-    app: AppHandle,
+pub async fn start_chat<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
-    request: ChatRequest,
-) -> Result<String, String> {
+    mut request: ChatRequest,
+) -> Result<TurnScope, String> {
     validate_chat_request(&request)?;
     let mut settings = settings_lock(&state)?.clone();
     if request
@@ -1623,10 +1698,15 @@ pub async fn start_chat(
         settings.model = request.model.clone();
     }
     let generation_id = request.generation_id.clone();
+    let output_limited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let provider = create_provider(
         &settings,
         &state,
-        Some((app.clone(), generation_id.clone())),
+        Some((
+            app.clone(),
+            generation_id.clone(),
+            Arc::clone(&output_limited),
+        )),
     )?;
     authorize_endpoint(
         provider.endpoint_is_remote(),
@@ -1652,15 +1732,67 @@ pub async fn start_chat(
     let storage_request = request.clone();
     let history = tauri::async_runtime::spawn_blocking(move || {
         let mut store = Store::open(storage_path).map_err(|error| error.to_string())?;
+        let r = &storage_request;
+        let route = route_chat(
+            &store,
+            &r.workspace_id,
+            &r.question,
+            r.mode,
+            &r.document_ids,
+            &r.scope_ids,
+            r.previous_document,
+        )
+        .map_err(|e| e.to_string())?;
+        let describe = |ids: &[String]| {
+            ids.iter()
+                .map(|id| {
+                    let doc = store
+                        .workspace_document(&r.workspace_id, id)
+                        .map_err(|_| "scopeMissing".to_owned())?;
+                    Ok(Attachment {
+                        document_id: doc.document_id,
+                        filename: doc.filename,
+                        file_size: doc.file_size,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        if route.scope.len() > 32 {
+            return Err("scopeLimit".into());
+        }
+        let chat = TurnScope {
+            mode: r.mode,
+            documents: route.documents,
+            scope: if route.documents {
+                describe(&route.scope)?
+            } else {
+                // Missing files must not block an ordinary conversation.
+                let remaining = route
+                    .scope
+                    .into_iter()
+                    .filter_map(
+                        |id| match store.workspace_has_document(&r.workspace_id, &id) {
+                            Ok(true) => Some(Ok(id)),
+                            Ok(false) => None,
+                            Err(e) => Some(Err(e.to_string())),
+                        },
+                    )
+                    .collect::<Result<Vec<_>, String>>()?;
+                describe(&remaining)?
+            },
+        };
+        let references = references_json(describe(&r.document_ids)?, Some(chat.clone()))
+            .map_err(|e| e.to_string())?;
         store
-            .prepare_conversation_turn(
+            .prepare_turn_with_references(
                 &storage_request.workspace_id,
                 &storage_request.conversation_id,
                 &storage_request.user_message_id,
                 &storage_request.assistant_message_id,
-                &storage_request.question,
+                (&storage_request.question, &references),
                 storage_request.edit_message_id.as_deref(),
             )
+            .map(|history| (history, chat))
             .map_err(|error| error.to_string())
     })
     .await;
@@ -1673,14 +1805,17 @@ pub async fn start_chat(
             return Err("conversation persistence worker failed".to_owned());
         }
     };
-    let history = match history {
-        Ok(history) => history
-            .into_iter()
-            .map(|turn: ConversationHistory| ChatTurn {
-                question: turn.question,
-                answer: turn.answer,
-            })
-            .collect::<Vec<_>>(),
+    let (history, chat) = match history {
+        Ok((history, chat)) => (
+            history
+                .into_iter()
+                .map(|turn: ConversationHistory| ChatTurn {
+                    question: turn.question,
+                    answer: turn.answer,
+                })
+                .collect::<Vec<_>>(),
+            chat,
+        ),
         Err(error) => {
             if let Ok(mut active) = jobs.lock() {
                 active.remove(&generation_id);
@@ -1689,6 +1824,13 @@ pub async fn start_chat(
         }
     };
     let app_handle = app.clone();
+    request.document_ids = chat.scope.iter().map(|a| a.document_id.clone()).collect();
+    request.mode = if chat.documents {
+        chat.mode
+    } else {
+        ChatMode::General
+    };
+    let assistant_id = request.assistant_message_id.clone();
     let worker_generation_id = generation_id.clone();
     let embedding_runtime = Arc::clone(&state.embedding_runtime);
     let embedding_batch_size = state.embedding_batch_size();
@@ -1705,8 +1847,18 @@ pub async fn start_chat(
             cancellation,
             runtime: embedding_runtime,
             embedding_batch_size,
+            output_limited,
         });
         if let Err(error) = outcome {
+            // Initialization can fail before a stream exists (for example if
+            // the embedding cache has been moved). Keep partial output intact.
+            if let Ok(mut store) = Store::open(&database_path) {
+                let _ = store.finish_failed_stream(
+                    &assistant_id,
+                    cancellation_observer.is_cancelled(),
+                    &error,
+                );
+            }
             let event = if cancellation_observer.is_cancelled() {
                 ChatEvent {
                     generation_id: worker_generation_id.clone(),
@@ -1730,7 +1882,7 @@ pub async fn start_chat(
             jobs.remove(&worker_generation_id);
         }
     });
-    Ok(generation_id)
+    Ok(chat)
 }
 
 #[tauri::command]
@@ -1988,10 +2140,10 @@ fn process_ollama_pull_line(
     Ok(*succeeded)
 }
 
-fn create_provider(
+fn create_provider<R: tauri::Runtime>(
     settings: &DesktopSettings,
     state: &AppState,
-    events: Option<(AppHandle, String)>,
+    events: Option<(AppHandle<R>, String, Arc<std::sync::atomic::AtomicBool>)>,
 ) -> Result<Box<dyn LlmProvider>, String> {
     settings.validate()?;
     let kind = settings.provider_kind()?;
@@ -2034,41 +2186,47 @@ fn create_provider(
         }
         let engine = state.native_engine().map_err(|error| error.to_string())?;
         let provider = engine.provider(config).with_resource_guard(lease);
-        return Ok(Box::new(if let Some((app, generation_id)) = events {
-            let metrics_app = app.clone();
-            let metrics_id = generation_id.clone();
-            provider
-                .with_status(move |stage| {
-                    let _ = emit_chat(
-                        &app,
-                        ChatEvent {
-                            generation_id: generation_id.clone(),
-                            kind: match stage {
-                                NativeStage::Loading => "nativeLoading",
-                                NativeStage::Preparing => "nativePreparing",
-                                NativeStage::EvaluatingPrompt => "nativeEvaluating",
-                                NativeStage::Thinking => "nativeThinkingStage",
-                                NativeStage::Generating => "nativeGenerating",
+        return Ok(Box::new(
+            if let Some((app, generation_id, output_limited)) = events {
+                let metrics_app = app.clone();
+                let metrics_id = generation_id.clone();
+                provider
+                    .with_status(move |stage| {
+                        let _ = emit_chat(
+                            &app,
+                            ChatEvent {
+                                generation_id: generation_id.clone(),
+                                kind: match stage {
+                                    NativeStage::Loading => "nativeLoading",
+                                    NativeStage::Preparing => "nativePreparing",
+                                    NativeStage::EvaluatingPrompt => "nativeEvaluating",
+                                    NativeStage::Thinking => "nativeThinkingStage",
+                                    NativeStage::Generating => "nativeGenerating",
+                                },
+                                text: None,
+                                answer: None,
+                                error: None,
                             },
-                            text: None,
-                            answer: None,
-                            error: None,
-                        },
-                    );
-                })
-                .with_diagnostics(move |metrics| {
-                    let payload =
-                        serde_json::json!({ "generationId": metrics_id, "inference": metrics });
-                    emit_native_diagnostics(&metrics_app, payload);
-                })
-        } else {
-            provider
-        }));
+                        );
+                    })
+                    .with_diagnostics(move |metrics| {
+                        output_limited.store(
+                            metrics.stop_reason == Some("token_limit"),
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        let payload =
+                            serde_json::json!({ "generationId": metrics_id, "inference": metrics });
+                        emit_native_diagnostics(&metrics_app, payload);
+                    })
+            } else {
+                provider
+            },
+        ));
     }
     let api_key = if kind.is_local() {
         None
     } else {
-        settings::load_api_key(kind)?
+        settings::load_api_key(kind, &settings.endpoint)?
     };
     ProviderConfig::from_values(
         kind,
@@ -2081,7 +2239,7 @@ fn create_provider(
     .map_err(|error| error.to_string())
 }
 
-fn emit_native_diagnostics(app: &AppHandle, payload: serde_json::Value) {
+fn emit_native_diagnostics(app: &AppHandle<impl tauri::Runtime>, payload: serde_json::Value) {
     #[cfg(debug_assertions)]
     eprintln!("native-diagnostics {payload}");
     let _ = app.emit("rust-rag://native-diagnostics", payload);
@@ -2097,14 +2255,32 @@ fn conversation_message_payloads(
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|message| {
-            let mut citations: Vec<CitationPayload> = serde_json::from_str(&message.citations_json)
-                .map_err(|_| "stored conversation citations are invalid".to_owned())?;
+            let (attachments, chat, mut citations): (_, _, Vec<CitationPayload>) =
+                if message.role == "user" {
+                    match serde_json::from_str(&message.citations_json)
+                        .map_err(|_| "invalid stored attachments")?
+                    {
+                        TurnReferences::Legacy(files) => (files, None, vec![]),
+                        TurnReferences::Current { attachments, chat } => {
+                            (attachments, Some(chat), vec![])
+                        }
+                    }
+                } else {
+                    (
+                        vec![],
+                        None,
+                        serde_json::from_str(&message.citations_json)
+                            .map_err(|_| "invalid stored citations")?,
+                    )
+                };
             for citation in &mut citations {
                 citation.source_available = store
                     .workspace_has_document(workspace_id, &citation.document_id)
                     .map_err(|error| error.to_string())?;
             }
             Ok(ConversationMessage {
+                chat,
+                attachments,
                 id: message.id,
                 conversation_id: message.conversation_id,
                 position: message.position,
@@ -2456,9 +2632,12 @@ fn restore_workspace_backup_with_provider<'a>(
                         role: message.role.clone(),
                         content: message.content.clone(),
                         status: message.status.clone(),
-                        citations_json: serde_json::to_string(&message.citations).map_err(
-                            |_| "conversation citations could not be encoded".to_owned(),
-                        )?,
+                        citations_json: if message.role == "user" {
+                            references_json(message.attachments.clone(), message.chat.clone())
+                        } else {
+                            serde_json::to_string(&message.citations)
+                        }
+                        .map_err(|_| "conversation citations could not be encoded".to_owned())?,
                         insufficient_evidence: message.insufficient_evidence,
                         error: message.error.clone(),
                         created_at: message.created_at.clone(),
@@ -2669,6 +2848,16 @@ fn validate_backup_manifest(manifest: &WorkspaceBackupManifest) -> Result<(), St
                 || message.created_at.is_empty()
                 || message.created_at.len() > 64
                 || previous_position.is_some_and(|previous| message.position <= previous)
+                || message.chat.as_ref().is_some_and(|chat| {
+                    chat.scope.len() > 32
+                        || chat.scope.iter().any(|a| {
+                            validate_document_id(&a.document_id).is_err() || a.filename.len() > 512
+                        })
+                })
+                || message.attachments.len() > 32
+                || message.attachments.iter().any(|a| {
+                    validate_document_id(&a.document_id).is_err() || a.filename.len() > 512
+                })
                 || message.citations.len() > 1_000
             {
                 return Err("workspace backup contains an invalid conversation message".to_owned());
@@ -2804,8 +2993,8 @@ struct SharedEmbedding<'a> {
     batch_size: usize,
 }
 
-struct IndexDocumentsJob<'a> {
-    app: &'a AppHandle,
+struct IndexDocumentsJob<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
     data_dir: &'a Path,
     database_path: &'a Path,
     embedding_model: LocalEmbeddingModel,
@@ -2817,7 +3006,9 @@ struct IndexDocumentsJob<'a> {
     reindex: bool,
 }
 
-fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileResult>, String> {
+fn index_documents_blocking(
+    job: IndexDocumentsJob<'_, impl tauri::Runtime>,
+) -> Result<Vec<IndexFileResult>, String> {
     let IndexDocumentsJob {
         app,
         data_dir,
@@ -2880,10 +3071,10 @@ fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileR
                     metadata.len(),
                 )
                 .map_err(|error| error.to_string())?;
-            Ok::<_, String>((document_id, outcome))
+            Ok::<_, String>((document_id, outcome, metadata.len()))
         });
         let result = match indexed {
-            Ok((document_id, outcome)) => {
+            Ok((document_id, outcome, file_size)) => {
                 let (status, chunks) = match outcome {
                     IndexOutcome::Indexed { chunks } => (IndexStatus::Indexed, chunks),
                     IndexOutcome::AlreadyIndexed { chunks } => {
@@ -2892,6 +3083,7 @@ fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileR
                     IndexOutcome::Reindexed { chunks } => (IndexStatus::Reindexed, chunks),
                 };
                 IndexFileResult {
+                    file_size,
                     filename: filename.clone(),
                     document_id: Some(document_id),
                     chunks,
@@ -2900,6 +3092,7 @@ fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileR
                 }
             }
             Err(error) => IndexFileResult {
+                file_size: 0,
                 filename: filename.clone(),
                 document_id: None,
                 chunks: 0,
@@ -2951,18 +3144,18 @@ fn open_with_system_handler(path: &Path) -> Result<(), String> {
         .map_err(|_| "the system could not open the original document".to_owned())
 }
 
-fn credential_status(provider: ProviderKind) -> (bool, Option<String>) {
+fn credential_status(provider: ProviderKind, endpoint: &str) -> (bool, Option<String>) {
     if provider.is_local() {
         return (false, None);
     }
-    match settings::api_key_is_configured(provider) {
+    match settings::api_key_is_configured(provider, endpoint) {
         Ok(configured) => (configured, None),
         Err(error) => (false, Some(error)),
     }
 }
 
-struct ChatGenerationJob<'a> {
-    app: &'a AppHandle,
+struct ChatGenerationJob<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
     data_dir: &'a Path,
     database_path: &'a Path,
     settings: DesktopSettings,
@@ -2974,9 +3167,10 @@ struct ChatGenerationJob<'a> {
     runtime: Arc<EmbeddingRuntime>,
     /// Hardware-bounded batch size handed to the resident provider.
     embedding_batch_size: usize,
+    output_limited: Arc<std::sync::atomic::AtomicBool>,
 }
 
-fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
+fn run_chat(job: ChatGenerationJob<'_, impl tauri::Runtime>) -> Result<(), String> {
     let ChatGenerationJob {
         app,
         data_dir,
@@ -2988,6 +3182,7 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
         cancellation,
         runtime,
         embedding_batch_size,
+        output_limited,
     } = job;
     let runtime_builder = Builder::new_current_thread()
         .enable_all()
@@ -3000,12 +3195,18 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
             retrieval: SearchOptions {
                 top_k: settings.top_k,
                 filter: rust_rag_retrieval::SearchFilter {
+                    document_ids: request.document_ids.clone(),
                     workspace_id: Some(request.workspace_id.clone()),
                     ..rust_rag_retrieval::SearchFilter::default()
                 },
                 ..SearchOptions::default()
             },
             context_token_budget: settings.context_token_budget,
+            processing: match request.mode {
+                ChatMode::FullContext => DocumentProcessing::FullContext,
+                ChatMode::Automatic => DocumentProcessing::Automatic,
+                _ => DocumentProcessing::Hybrid,
+            },
             generation: GenerationSettings {
                 context_window: if is_native {
                     settings.native_context_window
@@ -3020,15 +3221,26 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
         // is released as soon as the stream is created: streaming generation
         // must not hold the embedding lock, otherwise a concurrent import or a
         // cached-model release would block for the whole answer.
-        let stream = if is_native && is_greeting(&request.question) {
-            greeting_stream(
+        let stream = if request.mode == ChatMode::General {
+            general_stream(
                 provider.as_ref(),
                 &request.question,
+                &history,
                 &options.generation,
                 cancellation.clone(),
             )
             .await
         } else {
+            emit_chat(
+                app,
+                ChatEvent {
+                    generation_id: request.generation_id.clone(),
+                    kind: "searchingDocuments",
+                    text: None,
+                    answer: None,
+                    error: None,
+                },
+            )?;
             let embedding_model = settings.embedding_kind()?;
             let mut lease = runtime
                 .acquire(
@@ -3083,7 +3295,14 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
                 Ok(event) => event,
                 Err(error) => {
                     let cancelled = cancellation.is_cancelled();
-                    let error_text = error.to_string();
+                    let mut error_text = error.to_string();
+                    if output_limited.load(std::sync::atomic::Ordering::Acquire) {
+                        error_text.push_str(if settings.locale == "tr" {
+                            " Yanıt çıktı sınırına ulaştı ve eksik kalmış olabilir."
+                        } else {
+                            " The response reached the output limit and may be incomplete."
+                        });
+                    }
                     store
                         .update_assistant_message(
                             &request.assistant_message_id,
@@ -3121,7 +3340,17 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
                         },
                     )?;
                 }
-                AnswerEvent::Completed(answer) => {
+                AnswerEvent::Completed(mut answer) => {
+                    if output_limited.load(std::sync::atomic::Ordering::Acquire)
+                        && !answer.insufficient_evidence
+                    {
+                        let notice = if settings.locale == "tr" {
+                            "\n\n*Yanıt çıktı sınırına ulaştı ve eksik kalmış olabilir.*"
+                        } else {
+                            "\n\n*The response reached the output limit and may be incomplete.*"
+                        };
+                        answer.answer.push_str(notice);
+                    }
                     partial_answer = answer.answer.clone();
                     let answer_payload = RagAnswerPayload::from(answer);
                     let citations_json = serde_json::to_string(&answer_payload.citations)
@@ -3154,6 +3383,24 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
 }
 
 fn validate_chat_request(request: &ChatRequest) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    if request.scope_ids.len() > 32
+        || request
+            .scope_ids
+            .iter()
+            .any(|id| validate_document_id(id).is_err() || !seen.insert(id))
+    {
+        return Err("invalid document scope".into());
+    }
+    seen.clear();
+    if request.document_ids.len() > 32
+        || request
+            .document_ids
+            .iter()
+            .any(|id| validate_document_id(id).is_err() || !seen.insert(id))
+    {
+        return Err("invalid or duplicate chat attachments (maximum 32)".into());
+    }
     for (value, label) in [
         (request.generation_id.as_str(), "generation"),
         (request.workspace_id.as_str(), "workspace"),
@@ -3243,12 +3490,15 @@ fn file_name(path: &Path) -> Result<String, String> {
         .ok_or_else(|| "selected document has an invalid filename".to_owned())
 }
 
-fn emit_index_progress(app: &AppHandle, progress: IndexProgress) -> Result<(), String> {
+fn emit_index_progress(
+    app: &AppHandle<impl tauri::Runtime>,
+    progress: IndexProgress,
+) -> Result<(), String> {
     app.emit(INDEX_PROGRESS_EVENT, progress)
         .map_err(|_| "indexing progress could not be delivered".to_owned())
 }
 
-fn emit_chat(app: &AppHandle, event: ChatEvent) -> Result<(), String> {
+fn emit_chat(app: &AppHandle<impl tauri::Runtime>, event: ChatEvent) -> Result<(), String> {
     app.emit(CHAT_EVENT, event)
         .map_err(|_| "chat update could not be delivered".to_owned())
 }
@@ -3278,8 +3528,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_user_references_are_still_readable() {
+        for json in [r#"[]"#, r#"[{"documentId":"old","filename":"Old.pdf"}]"#] {
+            assert!(matches!(
+                serde_json::from_str::<TurnReferences>(json),
+                Ok(TurnReferences::Legacy(_))
+            ));
+        }
+    }
+
+    #[test]
     fn chat_inputs_are_bounded_and_generation_ids_are_strict() {
         let request = ChatRequest {
+            mode: ChatMode::Automatic,
+            scope_ids: vec![],
+            previous_document: false,
+            document_ids: vec![],
             generation_id: "chat-1".to_owned(),
             workspace_id: "default".to_owned(),
             conversation_id: "conversation-1".to_owned(),
@@ -3310,6 +3574,7 @@ mod tests {
             text: None,
             answer: Some(
                 RagAnswer {
+                    context_sources: vec![],
                     answer: "Answer".to_owned(),
                     citations: vec![Citation {
                         source_id: "S1".to_owned(),
@@ -3385,7 +3650,22 @@ mod tests {
                             role: "user".to_owned(),
                             content: "What does the report say?".to_owned(),
                             status: "complete".to_owned(),
-                            citations_json: "[]".to_owned(),
+                            citations_json: {
+                                let file = Attachment {
+                                    file_size,
+                                    document_id: indexed_document.metadata.id.to_string(),
+                                    filename: "report.txt".into(),
+                                };
+                                references_json(
+                                    vec![file.clone()],
+                                    Some(TurnScope {
+                                        mode: ChatMode::Document,
+                                        documents: true,
+                                        scope: vec![file],
+                                    }),
+                                )
+                                .unwrap()
+                            },
                             insufficient_evidence: false,
                             error: None,
                             created_at: "2026-01-02T03:04:05Z".to_owned(),
@@ -3398,6 +3678,7 @@ mod tests {
                             content: "The response was cancelled.".to_owned(),
                             status: "cancelled".to_owned(),
                             citations_json: serde_json::to_string(&[CitationPayload {
+                                context_only: false,
                                 source_id: "S1".to_owned(),
                                 document_id: "sha256:historical".to_owned(),
                                 chunk_id: "chunk-1".to_owned(),
@@ -3474,6 +3755,26 @@ mod tests {
                 .conversation_messages("restored-1", &restored_conversations[0].id)
                 .expect("restored messages should be queryable");
             assert_eq!(restored_messages[0].content, "What does the report say?");
+            let payloads = conversation_message_payloads(
+                &restored_store,
+                "restored-1",
+                &restored_conversations[0].id,
+            )
+            .unwrap();
+            let chat = payloads[0].chat.as_ref().unwrap();
+            assert_eq!(chat.mode, ChatMode::Document);
+            assert!(chat.documents);
+            assert_eq!(
+                chat.scope[0].document_id,
+                payloads[0].attachments[0].document_id
+            );
+            assert_eq!(chat.scope[0].file_size, file_size);
+            assert_eq!(
+                payloads[0].attachments[0].document_id,
+                indexed_document.metadata.id.to_string()
+            );
+            assert!(payloads[0].citations.is_empty());
+            assert!(payloads[1].attachments.is_empty());
             assert_eq!(restored_messages[0].created_at, "2026-01-02T03:04:05Z");
             assert_eq!(restored_messages[1].status, "cancelled");
             let citations: Vec<CitationPayload> =
@@ -3674,3 +3975,7 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", windows, target_arch = "x86_64"))]
+#[path = "desktop_smoke.rs"]
+mod desktop_smoke;

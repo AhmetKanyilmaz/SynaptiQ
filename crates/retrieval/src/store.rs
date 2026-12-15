@@ -116,6 +116,8 @@ pub struct DocumentChunkPreview {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SearchFilter {
+    /// A turn's selected documents. The workspace constraint still applies.
+    pub document_ids: Vec<String>,
     pub filename: Option<String>,
     pub document_id: Option<String>,
     pub page_number: Option<u32>,
@@ -383,9 +385,51 @@ impl Store {
             provider.dimensions(),
         )?;
 
+        if options.filter.document_ids.is_empty() {
+            return self.ranked_candidates(query, &query_embedding, options);
+        }
+        if options.filter.document_ids.len() > 32 || options.filter.document_id.is_some() {
+            return Err(RetrievalError::InvalidInput("invalid document selection"));
+        }
+        // Apply the ID before both vector and FTS ranking. Reuse one embedding
+        // and interleave documents so a single long PDF cannot take every slot.
+        let mut selected = options.clone();
+        selected.filter.document_ids.clear();
+        let mut batches = Vec::new();
+        for id in &options.filter.document_ids {
+            selected.filter.document_id = Some(id.clone());
+            let hits = self.ranked_candidates(query, &query_embedding, &selected)?;
+            if hits.is_empty() {
+                return Ok(Vec::new());
+            }
+            batches.push(hits.into_iter());
+        }
+        let mut output = Vec::new();
+        loop {
+            let before = output.len();
+            for batch in &mut batches {
+                if let Some(hit) = batch.next() {
+                    output.push(hit);
+                    if output.len() == options.top_k {
+                        return Ok(output);
+                    }
+                }
+            }
+            if output.len() == before {
+                return Ok(output);
+            }
+        }
+    }
+
+    fn ranked_candidates(
+        &self,
+        query: &str,
+        query_embedding: &[f32],
+        options: &SearchOptions,
+    ) -> Result<Vec<SearchResult>, RetrievalError> {
         let candidate_limit = options.top_k.saturating_mul(4).max(options.top_k);
         let semantic =
-            self.semantic_candidates(&query_embedding, candidate_limit, &options.filter)?;
+            self.semantic_candidates(query_embedding, candidate_limit, &options.filter)?;
         let lexical = self.lexical_candidates(query, candidate_limit, &options.filter)?;
         // One query loads every semantic candidate instead of one query per
         // candidate; the result map is keyed by chunk ID so ranking is unchanged.
@@ -583,6 +627,20 @@ impl Store {
                 })
             },
         )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Only names and IDs, independent of pagination and UI search filters.
+    pub fn workspace_filenames(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(String, String)>, RetrievalError> {
+        let mut statement = self.connection.prepare(
+            "SELECT d.document_id, d.filename FROM workspace_documents w
+             JOIN documents d ON d.document_id = w.document_id
+             WHERE w.workspace_id = ?1 ORDER BY d.document_id",
+        )?;
+        let rows = statement.query_map([workspace_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -838,6 +896,31 @@ impl Store {
         question: &str,
         edit_message_id: Option<&str>,
     ) -> Result<Vec<ConversationHistory>, RetrievalError> {
+        self.prepare_turn_with_references(
+            workspace_id,
+            conversation_id,
+            user_message_id,
+            assistant_message_id,
+            (question, "[]"),
+            edit_message_id,
+        )
+    }
+
+    /// Store user document references atomically with the question. User
+    /// references and assistant citations are separate role-specific payloads.
+    pub fn prepare_turn_with_references(
+        &mut self,
+        workspace_id: &str,
+        conversation_id: &str,
+        user_message_id: &str,
+        assistant_message_id: &str,
+        user_input: (&str, &str),
+        edit_message_id: Option<&str>,
+    ) -> Result<Vec<ConversationHistory>, RetrievalError> {
+        let (question, references) = user_input;
+        if references.len() > 1_000_000 {
+            return Err(RetrievalError::InvalidInput("message references too large"));
+        }
         if question.trim().is_empty() || question.chars().count() > 10_000 {
             return Err(RetrievalError::InvalidInput(
                 "question must contain 1 to 10000 characters",
@@ -874,9 +957,9 @@ impl Store {
                 params![conversation_id, position],
             )?;
             transaction.execute(
-                "UPDATE messages SET content = ?1, status = 'complete', error = NULL
+                "UPDATE messages SET content = ?1, status = 'complete', error = NULL, citations_json = ?3
                  WHERE message_id = ?2",
-                params![question.trim(), edit_message_id],
+                params![question.trim(), edit_message_id, references],
             )?;
             position
         } else {
@@ -897,9 +980,9 @@ impl Store {
                 )?;
             }
             transaction.execute(
-                "INSERT INTO messages(message_id, conversation_id, position, role, content, status)
-                 VALUES (?1, ?2, ?3, 'user', ?4, 'complete')",
-                params![user_message_id, conversation_id, position, question.trim()],
+                "INSERT INTO messages(message_id, conversation_id, position, role, content, status, citations_json)
+                 VALUES (?1, ?2, ?3, 'user', ?4, 'complete', ?5)",
+                params![user_message_id, conversation_id, position, question.trim(), references],
             )?;
             position
         };
@@ -918,6 +1001,20 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(history)
+    }
+
+    /// Finalize an early generation failure without overwriting a completed turn.
+    pub fn finish_failed_stream(
+        &mut self,
+        id: &str,
+        cancelled: bool,
+        error: &str,
+    ) -> Result<(), RetrievalError> {
+        self.connection.execute(
+            "UPDATE messages SET status=?1,error=?2 WHERE message_id=?3 AND role='assistant' AND status='streaming'",
+            params![if cancelled {"cancelled"}else{"error"},(!cancelled).then_some(error),id],
+        )?;
+        Ok(())
     }
 
     pub fn update_assistant_message(
@@ -1348,6 +1445,41 @@ impl Store {
             },
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Read evenly spaced chunks in page order without loading embeddings or
+    /// materializing all document text. The count describes indexed coverage.
+    pub fn document_samples(
+        &self,
+        workspace: &str,
+        document: &str,
+        page: Option<u32>,
+        limit: usize,
+    ) -> Result<(usize, Vec<SearchResult>), RetrievalError> {
+        let limit = limit.clamp(1, 32);
+        let mut statement = self.connection.prepare(
+            "WITH ordered AS (
+                SELECT c.chunk_id, row_number() OVER (ORDER BY c.page_number,c.start_offset,c.chunk_id)-1 AS n,
+                       count(*) OVER () AS total
+                FROM chunks c JOIN workspace_documents w ON c.document_id=w.document_id
+                WHERE w.workspace_id=?1 AND c.document_id=?2 AND (?3 IS NULL OR c.page_number=?3)
+             )
+             SELECT chunk_id,total FROM ordered
+             WHERE total<=?4 OR n=0 OR (?4>1 AND n*(?4-1)/(total-1) > (n-1)*(?4-1)/(total-1))
+             ORDER BY n LIMIT ?4"
+        )?;
+        let mut count = 0;
+        let ids = statement
+            .query_map(params![workspace, document, page, limit], |row| {
+                count = row.get(1)?;
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut results = self.load_search_results(ids.iter().map(String::as_str))?;
+        Ok((
+            count,
+            ids.iter().filter_map(|id| results.remove(id)).collect(),
+        ))
     }
 
     /// Load every requested chunk row in a single statement.

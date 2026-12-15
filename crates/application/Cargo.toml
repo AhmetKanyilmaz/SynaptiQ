@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+native-smoke = ["rust-rag-providers/native"]
+
 [dependencies]
+unicode-normalization = "0.1"
 async-stream = "0.3"
 futures-util = "0.3"
 rust-rag-ingestion = { path = "../ingestion" }

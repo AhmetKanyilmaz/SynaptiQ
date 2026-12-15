@@ -641,6 +641,7 @@ fn retrieval_is_strictly_scoped_to_workspace_memberships() {
 
 #[test]
 fn cancelled_chat_and_citations_persist_and_edit_truncates_following_turns() {
+    let references = r#"[{"documentId":"test-id","filename":"report.pdf"}]"#;
     let directory = TestDirectory::new();
     let mut store = Store::open(directory.database()).expect("database should open");
     store
@@ -648,12 +649,12 @@ fn cancelled_chat_and_citations_persist_and_edit_truncates_following_turns() {
         .expect("conversation should be created");
     assert!(
         store
-            .prepare_conversation_turn(
+            .prepare_turn_with_references(
                 DEFAULT_WORKSPACE_ID,
                 "chat-1",
                 "user-1",
                 "assistant-1",
-                "What does this source say?",
+                ("What does this source say?", references),
                 None,
             )
             .expect("first turn should be stored")
@@ -688,6 +689,8 @@ fn cancelled_chat_and_citations_persist_and_edit_truncates_following_turns() {
         .conversation_messages(DEFAULT_WORKSPACE_ID, "chat-1")
         .expect("stored messages should load");
     assert_eq!(messages[1].status, "cancelled");
+    assert_eq!(messages[0].citations_json, references);
+    assert_eq!(messages[2].citations_json, "[]");
     assert!(messages[1].citations_json.contains("saved excerpt"));
     assert_eq!(
         store
@@ -698,12 +701,12 @@ fn cancelled_chat_and_citations_persist_and_edit_truncates_following_turns() {
     );
 
     store
-        .prepare_conversation_turn(
+        .prepare_turn_with_references(
             DEFAULT_WORKSPACE_ID,
             "chat-1",
             "user-3",
             "assistant-3",
-            "Reworded first question",
+            ("Reworded first question", references),
             Some("user-1"),
         )
         .expect("editing a previous message should truncate its later turns");
@@ -712,6 +715,7 @@ fn cancelled_chat_and_citations_persist_and_edit_truncates_following_turns() {
         .expect("edited messages should load");
     assert_eq!(edited.len(), 2);
     assert_eq!(edited[0].content, "Reworded first question");
+    assert_eq!(edited[0].citations_json, references);
     assert_eq!(edited[1].status, "streaming");
 }
 
@@ -767,4 +771,55 @@ fn make_pdf(pages: &[&str]) -> Vec<u8> {
         .as_bytes(),
     );
     pdf
+}
+
+#[test]
+#[ignore = "requires a closed SQLite v3 snapshot, not a live database"]
+fn reopen_profile_snapshot_preserves_rows() {
+    let snapshot = PathBuf::from(std::env::var_os("RUST_RAG_TEST_SNAPSHOT").unwrap());
+    let directory = TestDirectory::new();
+    fs::copy(snapshot, directory.database()).unwrap();
+    let rows = || {
+        let db = Connection::open(directory.database()).unwrap();
+        let check: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        let mut digest = DefaultHasher::new();
+        for table in [
+            "metadata",
+            "workspaces",
+            "workspace_documents",
+            "documents",
+            "chunks",
+            "conversations",
+            "messages",
+        ] {
+            let mut statement = db
+                .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let columns = statement.column_count();
+            let mut cursor = statement.query([]).unwrap();
+            let mut count = 0;
+            while let Some(row) = cursor.next().unwrap() {
+                for i in 0..columns {
+                    use rusqlite::types::ValueRef;
+                    let value = row.get_ref(i).unwrap();
+                    std::mem::discriminant(&value).hash(&mut digest);
+                    match value {
+                        ValueRef::Null => (),
+                        ValueRef::Integer(n) => n.hash(&mut digest),
+                        ValueRef::Real(n) => n.to_bits().hash(&mut digest),
+                        ValueRef::Text(b) | ValueRef::Blob(b) => b.hash(&mut digest),
+                    }
+                }
+                count += 1;
+            }
+            eprintln!("{table} {count}");
+        }
+        digest.finish()
+    };
+    let before = rows();
+    drop(Store::open(directory.database()).unwrap());
+    assert_eq!(rows(), before);
 }

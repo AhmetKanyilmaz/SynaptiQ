@@ -14,7 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 futures-util = "0.3"
-keyring = "3.6.3"
+keyring = { version = "3.6.3", features = ["windows-native"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rust-rag-application = { path = "../../../crates/application" }
 rust-rag-ingestion = { path = "../../../crates/ingestion" }
@@ -31,6 +31,9 @@ tokio = { version = "1", features = ["net", "rt", "time"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+
+[features]
+desktop-smoke = ["tauri/test"]
 
 [lints]
 workspace = true

@@ -182,7 +182,11 @@ fn validate_endpoint(value: &str) -> Result<(), String> {
         return Err("provider endpoint must be at most 2048 characters".to_owned());
     }
     let url = Url::parse(value).map_err(|_| "provider endpoint must be a valid URL")?;
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+    {
         return Err("provider endpoint must not contain credentials or a fragment".to_owned());
     }
     let loopback = url
@@ -234,41 +238,54 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_extension("json.tmp")
 }
 
-pub fn store_api_key(provider: ProviderKind, value: &str) -> Result<(), String> {
-    if value.trim().is_empty() || value.len() > 4_096 {
-        return Err("API key must contain 1 to 4096 characters".to_owned());
+fn credential_entry(provider: ProviderKind, endpoint: &str) -> Result<keyring::Entry, String> {
+    use sha2::{Digest, Sha256};
+    if !cfg!(windows) {
+        return Err("credentialUnavailable".into());
     }
-    let entry = keyring::Entry::new(KEYRING_SERVICE, provider.id())
-        .map_err(|_| "operating-system credential storage is unavailable".to_owned())?;
-    entry
-        .set_password(value)
-        .map_err(|_| "API key could not be saved in operating-system credential storage".to_owned())
+    let normalized = Url::parse(endpoint).map_err(|_| "invalidEndpoint")?;
+    let account = format!(
+        "{}-{:x}",
+        provider.id(),
+        Sha256::digest(normalized.as_str().trim_end_matches('/').as_bytes())
+    );
+    keyring::Entry::new(KEYRING_SERVICE, &account).map_err(|_| "credentialUnavailable".into())
 }
 
-pub fn load_api_key(provider: ProviderKind) -> Result<Option<String>, String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, provider.id())
-        .map_err(|_| "operating-system credential storage is unavailable".to_owned())?;
+pub fn store_api_key(provider: ProviderKind, endpoint: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.trim().chars().any(char::is_control) || value.len() > 4_096
+    {
+        return Err("API key must contain 1 to 4096 characters".to_owned());
+    }
+    let entry = credential_entry(provider, endpoint)?;
+    let value = value.trim();
+    entry
+        .set_password(value)
+        .map_err(|_| "credentialUnavailable")?;
+    if load_api_key(provider, endpoint)?.as_deref() != Some(value) {
+        return Err("credentialUnavailable".into());
+    }
+    Ok(())
+}
+
+pub fn load_api_key(provider: ProviderKind, endpoint: &str) -> Result<Option<String>, String> {
+    let entry = credential_entry(provider, endpoint)?;
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => {
-            Err("API key could not be read from operating-system credential storage".to_owned())
-        }
+        Err(_) => Err("credentialUnavailable".to_owned()),
     }
 }
 
-pub fn api_key_is_configured(provider: ProviderKind) -> Result<bool, String> {
-    Ok(load_api_key(provider)?.is_some())
+pub fn api_key_is_configured(provider: ProviderKind, endpoint: &str) -> Result<bool, String> {
+    Ok(load_api_key(provider, endpoint)?.is_some())
 }
 
-pub fn remove_api_key(provider: ProviderKind) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, provider.id())
-        .map_err(|_| "operating-system credential storage is unavailable".to_owned())?;
+pub fn remove_api_key(provider: ProviderKind, endpoint: &str) -> Result<(), String> {
+    let entry = credential_entry(provider, endpoint)?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => {
-            Err("API key could not be removed from operating-system credential storage".to_owned())
-        }
+        Err(_) => Err("credentialUnavailable".to_owned()),
     }
 }
 
@@ -403,4 +420,20 @@ mod tests {
         };
         assert!(bad_batch.validate().is_err());
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "writes then removes an isolated random credential in the Windows vault"]
+fn windows_credential_roundtrip() {
+    let endpoint = format!("https://{}.invalid/v1", uuid::Uuid::new_v4());
+    let kind = ProviderKind::OpenAiCompatible;
+    let value = uuid::Uuid::new_v4().to_string();
+    store_api_key(kind, &endpoint, &value).unwrap();
+    let read = load_api_key(kind, &format!("{endpoint}/"));
+    let other = load_api_key(kind, &format!("{endpoint}/other"));
+    remove_api_key(kind, &endpoint).unwrap();
+    assert!(read.unwrap().as_ref() == Some(&value));
+    assert!(other.unwrap().is_none());
+    assert!(load_api_key(kind, &endpoint).unwrap().is_none());
 }

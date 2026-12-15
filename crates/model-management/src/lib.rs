@@ -39,6 +39,7 @@ pub enum ModelError {
 impl ModelError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => "storagePermission",
             Self::Io(_) => "storageError",
             Self::Metadata(_) => "invalidGguf",
             Self::Download(DownloadError::Paused) => "paused",
@@ -49,7 +50,7 @@ impl ModelError {
             Self::Download(_) => "downloadError",
             Self::InvalidPath => "invalidPath",
             Self::InvalidSource => "invalidSource",
-            Self::CorruptIndex => "storageError",
+            Self::CorruptIndex => "storageInventory",
             Self::Missing => "missing",
             Self::Busy => "busy",
             Self::Active => "active",
@@ -825,7 +826,10 @@ fn local_gguf(path: &Path) -> Result<PathBuf, ModelError> {
     {
         return Err(ModelError::InvalidPath);
     }
-    let path = fs::canonicalize(path)?;
+    let path = fs::canonicalize(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => ModelError::Missing,
+        _ => ModelError::Io(e),
+    })?;
     validate_path(&path)?;
     regular_metadata(&path)?.ok_or(ModelError::Missing)?;
     Ok(path)
