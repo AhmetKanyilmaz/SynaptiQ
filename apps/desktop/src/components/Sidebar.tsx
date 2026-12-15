@@ -15,12 +15,15 @@ import {
   WifiOff,
 } from "lucide-react";
 
+import { isRemoteSettings } from "../lib/providerStatus";
+import symbol from "../assets/synaptiq-symbol.svg";
 import { translate } from "../lib/i18n";
 import type { AppSettings, Page } from "../types";
 
 export type ChatNavigationItem = {
   id: string;
   title: string;
+  updatedAt?: string;
 };
 
 type Props = {
@@ -67,6 +70,16 @@ export function Sidebar({
     { id: "models", label: "models", icon: Bot },
     { id: "settings", label: "settings", icon: Settings },
   ];
+  const groups = new Map<string, ChatNavigationItem[]>();
+  for (const chat of chats) {
+    const date = chat.updatedAt ? new Date(chat.updatedAt) : null;
+    const now = new Date();
+    const day = date && !Number.isNaN(date.getTime()) ? new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() : null;
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+    const label = day === null ? t("dateUnknown") : day === today.getTime() ? t("today") : day === yesterday ? t("yesterday") : t("earlier");
+    groups.set(label, [...(groups.get(label) ?? []), chat]);
+  }
 
   return (
     <aside
@@ -75,9 +88,9 @@ export function Sidebar({
     >
       <div className="sidebar-brand">
         <div className="brand-mark" aria-hidden="true">
-          <Bot size={19} />
+          <img src={symbol} alt="" />
         </div>
-        {!collapsed && <span className="brand-name">rust-rag</span>}
+        {!collapsed && <span className="brand-name">SynaptiQ</span>}
         <button
           type="button"
           className="icon-button sidebar-toggle"
@@ -114,7 +127,9 @@ export function Sidebar({
           </label>
         )}
         <div className="sidebar-chat-list">
-          {chats.map((chat) => (
+          {[...groups].map(([label, items]) => <div className="conversation-group" key={label}>
+            {!collapsed && <p className="sidebar-section-label">{label}</p>}
+          {items.map((chat) => (
             <div className="sidebar-chat-row" key={chat.id}>
               <button
                 type="button"
@@ -175,7 +190,7 @@ export function Sidebar({
                 </div>
               )}
             </div>
-          ))}
+          ))}</div>)}
           {chats.length === 0 && !collapsed && (
             <p className="sidebar-empty">{t("noChats")}</p>
           )}
@@ -205,7 +220,7 @@ export function Sidebar({
           <Wifi size={16} aria-hidden="true" />
         )}
         {!collapsed && (
-          <span>{settings.offlineMode ? t("offline") : t("remoteMode")}</span>
+          <span>{isRemoteSettings(settings) ? t("remoteMode") : t("localProviderSelected")}</span>
         )}
       </div>
     </aside>

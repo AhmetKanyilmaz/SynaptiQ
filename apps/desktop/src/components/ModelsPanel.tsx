@@ -78,6 +78,8 @@ export function ModelsPanel({
     "installed",
   );
   const [customName, setCustomName] = useState("");
+  const [search, setSearch] = useState("");
+  const [installedOnly, setInstalledOnly] = useState(false);
   const [integrity, setIntegrity] = useState<Record<string, boolean | null>>({});
   const [integrityError, setIntegrityError] = useState<string | null>(null);
   const t = (key: Parameters<typeof translate>[1]) =>
@@ -197,6 +199,10 @@ export function ModelsPanel({
             </button>
           </div>
 
+          {section !== "native" && <div className="model-filter-row">
+            <input aria-label={t("searchModels")} placeholder={t("searchModels")} value={search} onChange={event => setSearch(event.target.value)} />
+            {section === "embedding" && <label className="thinking-toggle"><input type="checkbox" checked={installedOnly} onChange={event => setInstalledOnly(event.target.checked)} />{t("installedOnly")}</label>}
+          </div>}
           {section === "native" ? nativePanel : section === "generation" ? (
             <div className="model-library-section">
               {!system?.ollamaInstalled && (
@@ -301,7 +307,7 @@ export function ModelsPanel({
                   </div>
                 ) : (
                   <div className="model-list">
-                    {localModels.map((model) => (
+                    {localModels.filter(model => model.name.toLocaleLowerCase(settings.locale).includes(search.toLocaleLowerCase(settings.locale))).map((model) => (
                       <article className="model-card" key={model.digest}>
                         <div className="model-card-icon">
                           <Cpu size={20} aria-hidden="true" />
@@ -355,7 +361,7 @@ export function ModelsPanel({
                 <>
                   <p className="model-estimate-note">{t("hardwareEstimate")}</p>
                   <div className="model-list">
-                    {recommendedModels.map((model) => {
+                    {recommendedModels.filter(model => model.id.toLocaleLowerCase(settings.locale).includes(search.toLocaleLowerCase(settings.locale))).map((model) => {
                       const installed = localModels.some(
                         (entry) => entry.name === model.id || entry.model === model.id,
                       );
@@ -446,7 +452,7 @@ export function ModelsPanel({
                 </div>
               )}
               <div className="model-list">
-                {models.map((model) => (
+                {models.filter(model => (!installedOnly || model.downloaded) && model.id.toLocaleLowerCase(settings.locale).includes(search.toLocaleLowerCase(settings.locale))).map((model) => (
                   <article className="model-card" key={model.id}>
                     <div className="model-card-icon">
                       <Cpu size={20} aria-hidden="true" />

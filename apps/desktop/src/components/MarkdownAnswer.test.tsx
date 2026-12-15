@@ -27,4 +27,26 @@ describe("MarkdownAnswer", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector("[onerror]")).toBeNull();
   });
+
+  it("highlights code without interpreting its contents as HTML", () => {
+    const { container } = render(
+      <MarkdownAnswer onCitationClick={() => undefined}>
+        {"```javascript\nconst value = '<img src=x onerror=alert(1)>';\n```"}
+      </MarkdownAnswer>,
+    );
+    expect(container.querySelector(".hljs-keyword")).not.toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("code")?.textContent).toContain("<img");
+  });
+});
+
+it("copies only code text and labels the action in Turkish",async()=>{
+  const writeText=vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText}});
+  try{
+    render(<MarkdownAnswer locale="tr" onCitationClick={vi.fn()}>{"```py\nprint('Türkçe')\n```"}</MarkdownAnswer>);
+    fireEvent.click(screen.getByText("Kodu kopyala"));
+    await screen.findByText("Kopyalandı");
+    expect(writeText).toHaveBeenCalledWith("print('Türkçe')\n");
+  }finally{Reflect.deleteProperty(navigator,"clipboard");}
 });

@@ -1,4 +1,4 @@
-import { useId, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Cpu, Download, FolderOpen, HardDrive, ShieldCheck } from "lucide-react";
 
 import { nativeModelError, translate, type TranslationKey } from "../lib/i18n";
@@ -30,6 +30,8 @@ export function NativeModelsPanel({
   setup = false,
 }: Props) {
   const id = useId();
+  const [query, setQuery] = useState("");
+  const [installedOnly, setInstalledOnly] = useState(false);
   const t = (key: TranslationKey) => translate(locale, key);
   const { library, download, busy, error } = controller;
   const locked = busy || download !== null;
@@ -144,9 +146,13 @@ export function NativeModelsPanel({
         <p className="model-estimate-note">{t("nativeEmptyLibrary")}</p>
       )}
 
+      {library && <div className="model-filter-row">
+        <input aria-label={t("searchModels")} placeholder={t("searchModels")} value={query} onChange={event => setQuery(event.target.value)} />
+        <label className="thinking-toggle"><input type="checkbox" checked={installedOnly} onChange={event => setInstalledOnly(event.target.checked)} />{t("installedOnly")}</label>
+      </div>}
       {library && library.models.length > 0 && (
         <div className="model-list">
-          {library.models.map((model) => {
+          {library.models.filter(model => download?.id === model.id || ((!installedOnly || model.state === "installed") && model.name.toLocaleLowerCase(locale).includes(query.toLocaleLowerCase(locale)))).map((model) => {
             const selected = Boolean(model.path && model.path === selectedPath);
             const active = download?.id === model.id ? download : null;
             const details = [
@@ -174,7 +180,7 @@ export function NativeModelsPanel({
                   </div>
                   {details.length > 0 && <p>{details.join(" · ")}</p>}
                   {(model.repository || model.license || model.estimatedRamBytes != null ||
-                    model.estimatedVramBytes != null) && (
+                    model.estimatedVramBytes != null || model.path) && <details className="model-technical"><summary>{t("modelDetails")}</summary>
                     <dl className="native-model-details">
                       {model.repository && <><dt>{t("nativeModelSource")}</dt><dd>{model.repository}</dd></>}
                       {model.license && <><dt>{t("nativeModelLicense")}</dt><dd>{model.license}</dd></>}
@@ -185,8 +191,8 @@ export function NativeModelsPanel({
                         <><dt>{t("nativeEstimatedVram")}</dt><dd>{formatSize(model.estimatedVramBytes)}</dd></>
                       )}
                     </dl>
-                  )}
-                  {model.path && !setup && <p className="native-model-path">{model.path}</p>}
+                    {model.path && !setup && <p className="native-model-path">{model.path}</p>}
+                  </details>}
                   {active && <DownloadProgress progress={active.progress} t={t} />}
                 </div>
                 <div className="model-actions">

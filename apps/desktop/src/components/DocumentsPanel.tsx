@@ -3,6 +3,7 @@ import {
   ExternalLink,
   FilePlus2,
   FileText,
+  FileCode2,
   RotateCcw,
   Search,
   Trash2,
@@ -191,14 +192,16 @@ export function DocumentsPanel({
                 onClick={() => onSelectDocument(document)}
               >
                 <span className="document-file-icon">
-                  <FileText size={18} aria-hidden="true" />
+                  {document.fileType.toLowerCase().includes("json") ? <FileCode2 size={18} aria-hidden="true" /> : <FileText size={18} aria-hidden="true" />}
                 </span>
                 <span className="document-main">
                   <strong>{document.filename}</strong>
                   <span>
                     {document.fileType} · {formatBytes(document.fileSize)} ·{" "}
                     {document.chunkCount} {t("chunks")}
+                    {document.pageCount != null && <> · {document.pageCount} {t("pages")}</>}
                   </span>
+                  <span className="document-indexed">{t("indexed")}</span>
                   {!document.sourceAvailable && (
                     <span className="inline-warning">{t("sourceUnavailable")}</span>
                   )}

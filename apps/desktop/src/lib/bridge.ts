@@ -5,7 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
   ChatEvent,
-  ChatRequest,
+  ChatRequest, TurnScope,
   ConversationMessage,
   ConversationSummary,
   CustomPerformanceTuning,
@@ -394,9 +394,9 @@ export const bridge = {
     return typeof file === "string" ? file : null;
   },
 
-  async nativeDiagnostics(callback: (metrics: NativeMetrics) => void) {
-    return listen<{ inference?: NativeMetrics }>("rust-rag://native-diagnostics", ({ payload }) => {
-      if (payload.inference) callback(payload.inference);
+  async nativeDiagnostics(callback: (metrics: NativeMetrics, id:string) => void) {
+    return listen<{ inference?: NativeMetrics; generationId:string }>("rust-rag://native-diagnostics", ({ payload }) => {
+      if (payload.inference) callback(payload.inference,payload.generationId);
     });
   },
 
@@ -481,7 +481,7 @@ export const bridge = {
     const selected = await open({
       multiple: false,
       directory: false,
-      filters: [{ name: "rust-rag workspace backup", extensions: ["zip"] }],
+      filters: [{ name: "SynaptiQ workspace backup", extensions: ["zip"] }],
     });
     return typeof selected === "string" ? selected : null;
   },
@@ -584,7 +584,7 @@ export const bridge = {
   async startChat(
     request: ChatRequest,
     onEvent: (event: ChatEvent) => void,
-  ): Promise<string> {
+  ): Promise<TurnScope> {
     requireTauri();
     const unlisten = await listen<ChatEvent>("rust-rag://chat", (event) => {
       if (event.payload.generationId !== request.generationId) return;
@@ -598,7 +598,7 @@ export const bridge = {
       }
     });
     try {
-      return await invoke<string>("start_chat", { request });
+      return await invoke<TurnScope>("start_chat", { request });
     } catch (error) {
       unlisten();
       throw error;

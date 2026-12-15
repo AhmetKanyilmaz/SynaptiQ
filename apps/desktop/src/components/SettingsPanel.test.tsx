@@ -1,5 +1,7 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi, afterEach } from "vitest";
+
+afterEach(cleanup);
 
 import { SettingsPanel } from "./SettingsPanel";
 import type { AppSettings, NativeMetrics } from "../types";
@@ -27,13 +29,13 @@ const settings: AppSettings = {
   customGpuLayers: null,
 };
 
-function renderSettings(current: AppSettings, saveError = "", nativeMetrics?: NativeMetrics) {
+function renderSettings(current: AppSettings, saveError = "", nativeMetrics?: NativeMetrics, check=vi.fn(), saved=false) {
     const onChange = vi.fn();
     render(
       <SettingsPanel
         settings={current}
         nativeMetrics={nativeMetrics}
-        settingsResponse={null}
+        settingsResponse={saved?{...current,apiKeyConfigured:true,credentialStoreError:null}:null}
         models={[]}
         providerStatus={null}
         hardware={null}
@@ -43,7 +45,7 @@ function renderSettings(current: AppSettings, saveError = "", nativeMetrics?: Na
         onChange={onChange}
         onSave={vi.fn()}
         onRemoveApiKey={vi.fn()}
-        onCheckProvider={vi.fn()}
+        onCheckProvider={check}
         onApplyProfile={vi.fn()}
         onReleaseModels={vi.fn()}
         onThemeToggle={vi.fn()}
@@ -54,6 +56,16 @@ function renderSettings(current: AppSettings, saveError = "", nativeMetrics?: Na
 }
 
 describe("SettingsPanel", () => {
+  it("navigates categories while retaining provider and privacy controls", () => {
+    const onChange = renderSettings(settings);
+    fireEvent.click(screen.getByRole("button", { name: "Privacy" }));
+    const offline = screen.getByRole("checkbox", { name: "Explicit offline mode" });
+    expect(offline).toBeChecked();
+    fireEvent.click(offline);
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ offlineMode: false }));
+    fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+    expect(screen.getByRole("combobox", { name: "Provider" })).toBeVisible();
+  });
   it("announces settings save failures", () => {
     renderSettings(settings, "Credential storage is unavailable.");
     expect(screen.getByRole("status")).toHaveTextContent(
@@ -91,4 +103,24 @@ describe("SettingsPanel", () => {
     expect(screen.getByText(/Test GPU/)).toHaveTextContent("3072 / 1024 MiB");
     expect(screen.getByText(/843 ms/)).toBeInTheDocument();
   });
+});
+
+it("distinguishes pending credentials and prevents repeated remote checks",async()=>{
+  const confirm=vi.spyOn(window,"confirm").mockReturnValue(true);
+  try{
+    const check=vi.fn().mockRejectedValue("OpenAI-compatible endpoint returned HTTP status 401");
+    renderSettings({...settings,provider:"openai-compatible",offlineMode:false,endpoint:"https://example.invalid/v1"},"",undefined,check,true);
+    const key=screen.getByLabelText("API key");
+    const button=screen.getByRole("button",{name:"Check connection"});
+    fireEvent.change(key,{target:{value:"fixture-only"}});
+    expect(screen.getByText(/entered but not saved/)).toBeVisible();
+    fireEvent.click(button);
+    expect(check).not.toHaveBeenCalled();
+    fireEvent.change(key,{target:{value:""}});
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(await screen.findByText(/Authentication failed/)).toBeVisible();
+    expect(check).toHaveBeenCalledWith(true);
+    expect(button).toBeEnabled();
+  }finally{confirm.mockRestore();}
 });

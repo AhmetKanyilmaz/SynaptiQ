@@ -33,7 +33,7 @@ export function SourcePanel({
         <div>
           <p className="eyebrow">{t("sources")}</p>
           <h2>
-            {previewFilename ?? `${citations.length} ${t("sourcesCount")}`}
+            {previewFilename ?? `${citations.length} ${t(citations[0]?.contextOnly ? "contextCount" : "sourcesCount")}`}
           </h2>
         </div>
         {previewFilename ? (

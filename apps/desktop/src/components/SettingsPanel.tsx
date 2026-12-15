@@ -2,8 +2,10 @@ import { useState } from "react";
 import { Check, KeyRound, Link2, Save, ShieldCheck, WifiOff } from "lucide-react";
 
 import { PerformancePanel } from "./PerformancePanel";
+import symbol from "../assets/synaptiq-symbol.svg";
 import { bridge } from "../lib/bridge";
-import { providerLabel, translate } from "../lib/i18n";
+import { isRemoteSettings } from "../lib/providerStatus";
+import { desktopError,providerLabel, translate } from "../lib/i18n";
 import type {
   AppSettings,
   NativeMetrics,
@@ -68,25 +70,33 @@ export function SettingsPanel({
   isDark,
 }: Props) {
   const [apiKey, setApiKey] = useState("");
+  const [category, setCategory] = useState<"general" | "appearance" | "aiModels" | "providers" | "performance" | "documents" | "privacy" | "about">("providers");
   const [localMessage, setLocalMessage] = useState<string | null>(null);
   const t = (key: Parameters<typeof translate>[1]) =>
     translate(settings.locale, key);
   const isNative = settings.provider === "native";
   const usesApiKey = !isNative && settings.provider !== "ollama";
-  const isRemote = !isNative && (usesApiKey || endpointIsRemote(settings.endpoint));
+  const isRemote = isRemoteSettings(settings);
+  const [checking,setChecking]=useState(false);
+  const [connectionError,setConnectionError]=useState("");
   const providerKeyStatus =
-    settingsResponse?.provider === settings.provider ? settingsResponse : null;
+    settingsResponse?.provider === settings.provider && settingsResponse.endpoint===settings.endpoint ? settingsResponse : null;
 
   const update = <K extends keyof AppSettings>(
     key: K,
     value: AppSettings[K],
-  ) => onChange({ ...settings, [key]: value });
+  ) => {
+    if (key === "provider" || key === "endpoint") setApiKey("");
+    setConnectionError("");setLocalMessage(null);
+    onChange({ ...settings, [key]: value });
+  };
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setLocalMessage(null);
     try {
-      await onSave(settings, usesApiKey ? apiKey || undefined : undefined);
+      setConnectionError("");
+      await onSave(settings, usesApiKey ? apiKey.trim() || undefined : undefined);
       setApiKey("");
       setLocalMessage(t("saved"));
     } catch (error) {
@@ -95,13 +105,19 @@ export function SettingsPanel({
   };
 
   const checkProvider = async () => {
+    if (checking) return;
+    if(apiKey || !providerKeyStatus || providerKeyStatus.model!==settings.model ||
+        providerKeyStatus.offlineMode!==settings.offlineMode || providerKeyStatus.nativeModelPath!==settings.nativeModelPath){
+      setConnectionError(t("saveBeforeCheck"));return;
+    }
     if (isRemote && !window.confirm(t("remoteDisclosure"))) return;
+    setConnectionError(""); setChecking(true);
     setLocalMessage(null);
     try {
       await onCheckProvider(isRemote);
     } catch (error) {
-      setLocalMessage(error instanceof Error ? error.message : t("error"));
-    }
+      setConnectionError(desktopError(error, settings.locale));
+    } finally {setChecking(false);}
   };
 
   const selectModel = async () => {
@@ -123,12 +139,17 @@ export function SettingsPanel({
         </div>
         <span className="local-only-badge">
           <ShieldCheck size={15} aria-hidden="true" />
-          {t("offline")}
+          {t(settings.offlineMode?"offline":"online")}
         </span>
       </div>
 
+      <div className="settings-layout">
+      <nav className="settings-navigation" aria-label={t("settings")}>
+        {(["general", "appearance", "aiModels", "providers", "performance", "documents", "privacy", "about"] as const).map(item =>
+          <button type="button" key={item} aria-pressed={category === item} onClick={() => setCategory(item)}>{t(item === "documents" ? "documentSettings" : item === "about" ? "aboutSynaptiq" : item)}</button>)}
+      </nav>
       <form className="settings-form" onSubmit={(event) => void submit(event)}>
-        <section className="settings-card">
+        <section className="settings-card" hidden={category !== "providers" && category !== "aiModels"}>
           <div className="settings-card-heading">
             <div className="settings-icon"><Link2 size={18} /></div>
             <div>
@@ -205,7 +226,7 @@ export function SettingsPanel({
                 maxLength={256}
                 onChange={(event) => update("model", event.target.value)}
                 autoComplete="off"
-                required
+                required={category === "providers" || category === "aiModels"}
               />
             </label>
             <label className="field field-wide">
@@ -216,7 +237,7 @@ export function SettingsPanel({
                 maxLength={2048}
                 onChange={(event) => update("endpoint", event.target.value)}
                 autoComplete="url"
-                required
+                required={category === "providers" || category === "aiModels"}
               />
               <small>{t("endpointRules")}</small>
             </label>
@@ -233,22 +254,22 @@ export function SettingsPanel({
                   type="password"
                   value={apiKey}
                   maxLength={4096}
-                  onChange={(event) => setApiKey(event.target.value)}
+                  onChange={(event) => {setApiKey(event.target.value);setConnectionError("");setLocalMessage(null);}}
                   autoComplete="new-password"
                   aria-describedby="key-status"
                 />
               </div>
               <small id="key-status">
-                {providerKeyStatus?.apiKeyConfigured
+                {apiKey ? t("unsavedKey") : providerKeyStatus?.apiKeyConfigured
                   ? t("apiKeyStored")
                   : t("apiKeyMissing")}
               </small>
               {providerKeyStatus?.credentialStoreError && (
                 <small className="inline-error">
-                  {providerKeyStatus.credentialStoreError}
+                  {desktopError(providerKeyStatus.credentialStoreError,settings.locale)}
                 </small>
               )}
-              {providerKeyStatus?.apiKeyConfigured && (
+              {providerKeyStatus?.apiKeyConfigured && !checking && (
                 <button
                   type="button"
                   className="text-button danger-text"
@@ -271,26 +292,26 @@ export function SettingsPanel({
               className="secondary-button"
               type="button"
               onClick={() => void checkProvider()}
-              disabled={previewMode || (isNative && (!settings.nativeModelPath ||
-                providerKeyStatus?.nativeModelPath !== settings.nativeModelPath))}
+              disabled={previewMode || checking || saving || (isRemote && settings.offlineMode)}
             >
               <Link2 size={16} aria-hidden="true" />
-              {t(isNative ? "checkGguf" : "checkConnection")}
+              {t(checking ? "testingConnection" : isNative ? "checkGguf" : "checkConnection")}
             </button>
-            {providerStatus?.provider === settings.provider && (
+            {connectionError && <span className="inline-error" role="alert">{connectionError}</span>}
+            {!connectionError && !apiKey && !checking && providerStatus?.provider === settings.provider && (
               <span
                 className={`connection-result ${
                   providerStatus.available ? "connection-success" : "inline-error"
                 }`}
                 role="status"
               >
-                {providerStatus.available ? t(isNative ? "ggufAvailable" : "connected") : t("unavailable")}
+                {providerStatus.available ? t(isNative ? "ggufAvailable" : "connected") : t(isRemote?"badModel":"unavailable")}
               </span>
             )}
           </div>
         </section>
 
-        <section className="settings-card">
+        <section className="settings-card" hidden={category !== "privacy"}>
           <div className="settings-card-heading">
             <div className="settings-icon"><WifiOff size={18} /></div>
             <div>
@@ -311,14 +332,14 @@ export function SettingsPanel({
           )}
         </section>
 
-        <PerformancePanel
+        <div hidden={category !== "performance"}><PerformancePanel
           settings={settings}
           recommendations={hardware}
           onApplyProfile={onApplyProfile}
           onReleaseModels={onReleaseModels}
-        />
+        /></div>
 
-        <section className="settings-card">
+        <section className="settings-card" hidden={!(["general", "appearance", "aiModels", "documents"] as string[]).includes(category)}>
           <div className="settings-card-heading">
             <div className="settings-icon"><Save size={18} /></div>
             <div>
@@ -327,7 +348,7 @@ export function SettingsPanel({
             </div>
           </div>
           <div className="form-grid">
-            <label className="field">
+            <label className="field" hidden={category !== "documents"}>
               <span>{t("embeddingModel")}</span>
               <select
                 value={settings.embeddingModel}
@@ -341,7 +362,7 @@ export function SettingsPanel({
                 ))}
               </select>
             </label>
-            <label className="field">
+            <label className="field" hidden={category !== "documents"}>
               <span>{t("topK")}</span>
               <input
                 type="number"
@@ -351,7 +372,7 @@ export function SettingsPanel({
                 onChange={(event) => update("topK", Number(event.target.value))}
               />
             </label>
-            <label className="field">
+            <label className="field" hidden={category !== "aiModels"}>
               <span>{t("temperature")}</span>
               <input
                 type="number"
@@ -364,7 +385,7 @@ export function SettingsPanel({
                 }
               />
             </label>
-            <label className="field">
+            <label className="field" hidden={category !== "aiModels"}>
               <span>{t("contextWindow")}</span>
               <input
                 type="number"
@@ -377,7 +398,7 @@ export function SettingsPanel({
                 }
               />
             </label>
-            <label className="field">
+            <label className="field" hidden={category !== "general"}>
               <span>{t("language")}</span>
               <select
                 value={settings.locale}
@@ -389,7 +410,7 @@ export function SettingsPanel({
                 <option value="tr">{t("turkish")}</option>
               </select>
             </label>
-            <label className="field">
+            <label className="field" hidden={category !== "appearance"}>
               <span>{t("theme")}</span>
               <button
                 type="button"
@@ -403,6 +424,10 @@ export function SettingsPanel({
           </div>
         </section>
 
+        <section className="settings-card" hidden={category !== "about"}>
+          <div className="settings-card-heading"><img src={symbol} alt="" width="40" height="40" /><div><h2>{t("aboutSynaptiq")}</h2><p>{t("welcomeBody")}</p></div></div>
+        </section>
+
         {(localMessage || saveError) && (
           <p
             className={saveError || localMessage !== t("saved") ? "inline-error form-message" : "success-message form-message"}
@@ -412,26 +437,18 @@ export function SettingsPanel({
           </p>
         )}
         <div className="settings-footer">
-          <button type="submit" className="primary-button" disabled={saving}>
+          <button type="submit" className="primary-button" disabled={saving || checking}>
             <Save size={16} aria-hidden="true" />
             {saving ? t("saving") : t("save")}
           </button>
         </div>
       </form>
+      </div>
     </section>
   );
 }
 
-function endpointIsRemote(endpoint: string): boolean {
-  try {
-    const url = new URL(endpoint);
-    return !["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
-  } catch {
-    return true;
-  }
-}
-
-function InferenceReport({ metrics: m, locale }: { metrics: NativeMetrics; locale: AppSettings["locale"] }) {
+export function InferenceReport({ metrics: m, locale }: { metrics: NativeMetrics; locale: AppSettings["locale"] }) {
   const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
   const speed = (n: number | null) => n == null ? "?" : n.toFixed(2);
   const gpu = m.gpu;
@@ -449,6 +466,7 @@ function InferenceReport({ metrics: m, locale }: { metrics: NativeMetrics; local
         {" · "}{t("vramUsage")} {Math.round(gpu.usedBytes / 1048576)} / {Math.round(gpu.availableBytes / 1048576)} MiB</small>}
       <small>{t("inferenceRate")} {speed(m.promptTokensPerSecond)} / {speed(m.tokensPerSecond)} token/s</small>
       <small>{t("firstVisible")} {m.firstVisibleTokenMs ?? "?"} ms · {t("loadDuration")} {m.modelLoadMs == null ? t("modelReused") : m.modelLoadMs + " ms"}</small>
+      <small>{t("generatedCount")} {m.generatedTokens??"—"} · {t("inferenceDuration")} {m.totalMs??"—"} ms</small>
       {m.fallbackReasons.map((reason) => <small key={reason}>{t("backendFallback")} · {t(reasons[reason] ?? "fallbackExecution")}</small>)}
     </section>
   );

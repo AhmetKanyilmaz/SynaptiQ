@@ -8,7 +8,8 @@ export type ProviderId =
   | "anthropic"
   | "openai-compatible";
 
-export type NativeMetrics = {
+export type NativeMetrics = { generatedTokens?: number; totalMs?: number;
+  stopReason?: string | null;
   cpuBackend: "portable" | "avx2" | "cuda";
   fallbackReasons: string[];
   modelLoadMs: number | null;
@@ -63,6 +64,7 @@ export type IndexedDocument = {
   fileType: string;
   fileHash: string;
   chunkCount: number;
+  pageCount?: number | null;
   fileSize: number;
   sourceAvailable: boolean;
   importedAt: string;
@@ -83,7 +85,12 @@ export type ConversationSummary = {
   messageCount: number;
 };
 
-export type ConversationMessage = {
+export type ChatMode = "automatic" | "general" | "document" | "fullContext";
+export type TurnScope = { mode: ChatMode; documents: boolean; scope: ChatAttachment[] };
+export type ChatAttachment = { fileSize?: number; documentId: string; filename: string };
+
+export type ConversationMessage = { chat?: TurnScope | null;
+  attachments?: ChatAttachment[];
   id: string;
   conversationId: string;
   position: number;
@@ -297,7 +304,7 @@ export type IndexProgress = {
   error: string | null;
 };
 
-export type IndexFileResult = {
+export type IndexFileResult = { fileSize?: number;
   filename: string;
   documentId: string | null;
   chunks: number;
@@ -306,6 +313,7 @@ export type IndexFileResult = {
 };
 
 export type Citation = {
+  contextOnly?: boolean;
   sourceId: string;
   documentId: string;
   chunkId: string;
@@ -326,7 +334,8 @@ export type ChatTurn = {
   answer: string;
 };
 
-export type ChatRequest = {
+export type ChatRequest = { mode?: ChatMode; scopeIds?: string[]; previousDocument?: boolean;
+  documentIds?: string[];
   generationId: string;
   workspaceId: string;
   conversationId: string;
@@ -339,7 +348,7 @@ export type ChatRequest = {
   provider?: ProviderId;
 };
 
-export type NativeChatStage = "nativeLoading" | "nativePreparing" | "nativeEvaluating" | "nativeThinkingStage" | "nativeGenerating";
+export type NativeChatStage = "searchingDocuments" | "nativeLoading" | "nativePreparing" | "nativeEvaluating" | "nativeThinkingStage" | "nativeGenerating";
 
 export type ChatEvent =
   | { generationId: string; kind: NativeChatStage }

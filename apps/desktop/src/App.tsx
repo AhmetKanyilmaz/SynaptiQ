@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
   ArrowUp,
+  BookOpen,
   Check,
   Clipboard,
+  Code2,
   Download,
   FolderPlus,
   FilePlus2,
+  ChartNoAxesCombined,
   Menu,
   Paperclip,
   PanelRight,
@@ -22,26 +25,30 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { DocumentsPanel } from "./components/DocumentsPanel";
+import { ChatModelPicker } from "./components/ChatModelPicker";
 import { MarkdownAnswer } from "./components/MarkdownAnswer";
 import { ModelsPanel } from "./components/ModelsPanel";
 import { NativeModelsPanel } from "./components/NativeModelsPanel";
-import { SettingsPanel } from "./components/SettingsPanel";
+import { SettingsPanel, InferenceReport } from "./components/SettingsPanel";
 import { SetupWizard } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { SourcePanel } from "./components/SourcePanel";
+import symbol from "./assets/synaptiq-symbol.svg";
+import { endpointIsRemote,isRemoteSettings } from "./lib/providerStatus";
 import { bridge, isBrowserPreview } from "./lib/bridge";
-import { providerLabel, translate } from "./lib/i18n";
+import { desktopError, translate } from "./lib/i18n";
 import { useNativeModels } from "./lib/useNativeModels";
 import type {
   AppSettings,
-  ChatEvent,
+  ChatEvent, ChatMode, TurnScope,
+  ChatAttachment,
   Citation,
   ConversationMessage,
   CustomPerformanceTuning,
   DocumentChunkPreview,
   EmbeddingModelStatus,
   HardwareRecommendations,
-  IndexProgress,
+  IndexProgress,IndexFileResult,
   IndexedDocument,
   LocalModelInfo,
   ModelDownloadEvent,
@@ -56,6 +63,11 @@ import type {
 } from "./types";
 
 type ConversationTurn = {
+  chat?: TurnScope | null;
+  metrics?: NativeMetrics;
+  responseMs?: number;
+  modelName?: string;
+  attachments?: ChatAttachment[];
   id: string;
   userMessageId: string;
   question: string;
@@ -72,6 +84,7 @@ type ConversationTurn = {
 type Conversation = {
   id: string;
   title: string;
+  updatedAt?: string;
   turns: ConversationTurn[];
 };
 
@@ -101,6 +114,7 @@ const initialSettings: AppSettings = {
 
 export default function App() {
   const [settings, setSettings] = useState(initialSettings);
+  const [draft,setDraft]=useState<AppSettings>();
   const [settingsResponse, setSettingsResponse] =
     useState<SettingsResponse | null>(null);
   const [documents, setDocuments] = useState<IndexedDocument[]>([]);
@@ -116,16 +130,21 @@ export default function App() {
   const [nativeMetrics, setNativeMetrics] = useState<NativeMetrics | null>(null);
   useEffect(() => {
     if (!isTauri()) return;
-    const subscription = bridge.nativeDiagnostics(setNativeMetrics);
+    const subscription = bridge.nativeDiagnostics((metrics,id)=>{
+      setNativeMetrics(metrics);
+      setChats(current=>current.map(chat=>({...chat,turns:chat.turns.map(turn=>turn.generationId===id?{...turn,metrics}:turn)})));
+    });
     return () => { void subscription.then((stop) => stop()); };
   }, []);
   const nativeModels = useNativeModels(
-    page === "models" && settings.setupCompleted && !isBrowserPreview,
+    settings.setupCompleted && !isBrowserPreview,
   );
   const [collapsed, setCollapsed] = useState(false);
   const [dark, setDark] = useState(true);
   const [chats, setChats] = useState<Conversation[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const activeChatRef = useRef<string | null>(null);
+  activeChatRef.current = activeChatId;
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
     null,
@@ -134,6 +153,17 @@ export default function App() {
   const [documentSearch, setDocumentSearch] = useState("");
   const [documentSort, setDocumentSort] = useState("filename");
   const [documentType, setDocumentType] = useState("");
+  const [modeOverride,setModeOverride] = useState<ChatMode>();
+  const [scopeOverride,setScopeOverride] = useState<ChatAttachment[]>();
+  const scrollRef=useRef<HTMLDivElement>(null);
+  const followScroll=useRef(true);
+  const sending=useRef(false);
+  const cancelQueue=useRef(false);
+  const [pendingFiles, setPendingFiles] = useState<ChatAttachment[]>([]);
+  const [importing, setImporting] = useState(false);
+  const importBusy = useRef(false);
+  const draftEpoch = useRef(0);
+  const [sourceTurnId, setSourceTurnId] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
   const [activeModel, setActiveModel] = useState(initialSettings.model);
   const [availableProviderModels, setAvailableProviderModels] = useState<
@@ -156,7 +186,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
-  const [showSources, setShowSources] = useState(true);
+  const [showSources, setShowSources] = useState(false);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const documentRequestId = useRef(0);
@@ -166,6 +196,14 @@ export default function App() {
   activeWorkspaceRef.current = activeWorkspaceId;
 
   const activeChat = chats.find((chat) => chat.id === activeChatId) ?? null;
+  const lastTurn=activeChat?.turns.at(-1);
+  const mode = modeOverride ?? lastTurn?.chat?.mode ?? "automatic";
+  const scope = scopeOverride ?? lastTurn?.chat?.scope ?? lastTurn?.attachments ?? [];
+  const placeholder = mode === "general" ? "generalPlaceholder" : mode === "document" ? "askPlaceholder" : "autoPlaceholder";
+  useEffect(()=>{
+    const node=scrollRef.current;
+    if(node && followScroll.current) node.scrollTop=node.scrollHeight;
+  },[lastTurn, page]);
   const isGenerating = chats.some((chat) =>
     chat.turns.some((turn) => turn.streaming),
   );
@@ -198,18 +236,42 @@ export default function App() {
 
   const importPaths = useCallback(
     async (paths: string[]) => {
-      if (paths.length === 0) return;
+      if (paths.length === 0 || importBusy.current) return;
+      const epoch = draftEpoch.current;
+      const attach = page === "chat";
       if (!activeWorkspaceId) {
         setError(t("workspaceUnavailable"));
         return;
       }
       setError(null);
+      importBusy.current = true;
+      setImporting(true);
       try {
-        const results = await bridge.indexDocuments(
-          paths,
-          activeWorkspaceId,
-          (progress) => setIndexProgress(progress),
-        );
+        cancelQueue.current=false;
+        const results:IndexFileResult[]=[];
+        if(attach) {
+          if(paths.length>32) throw new Error(t("scopeLimit"));
+          for(const [index,path] of paths.entries()){
+            if(cancelQueue.current || epoch!==draftEpoch.current || activeWorkspaceRef.current!==activeWorkspaceId) break;
+            const batch=await bridge.indexDocuments([path],activeWorkspaceId,progress=>{
+              setIndexProgress({...progress,completed:index+progress.completed,total:paths.length});
+            });
+            results.push(...batch);
+          }
+        } else {
+          results.push(...await bridge.indexDocuments(paths,activeWorkspaceId,setIndexProgress));
+        }
+        if (activeWorkspaceRef.current !== activeWorkspaceId) return;
+        if (attach && epoch === draftEpoch.current) {
+          if(mode==="general" && results.some(r=>r.documentId))setModeOverride("document");
+          setPendingFiles((files) => {
+            const byId = new Map(files.map((file) => [file.documentId, file]));
+            for (const {documentId, filename, fileSize, status} of results) {
+              if (status !== "failed" && documentId) byId.set(documentId, {documentId, filename,fileSize});
+            }
+            return [...byId.values()];
+          });
+        }
         await refreshDocuments();
         const failed = results.filter((result) => result.status === "failed");
         if (failed.length > 0) {
@@ -220,12 +282,14 @@ export default function App() {
           );
         }
       } catch (reason) {
-        setError(messageOf(reason, t("uploadFailed")));
+        setError(desktopError(reason,settings.locale));
       } finally {
+        importBusy.current = false;
+        setImporting(false);
         setIndexProgress(null);
       }
     },
-    [activeWorkspaceId, refreshDocuments, t],
+    [activeWorkspaceId, refreshDocuments, page, t,settings.locale,mode],
   );
 
   const refreshModels = useCallback(async () => {
@@ -251,6 +315,8 @@ export default function App() {
       const response = await bridge.getSettings();
       setSettingsResponse(response);
       setSettings(settingsFromResponse(response));
+      setDraft(undefined);
+      setProviderStatus(null);
       setActiveModel(response.model);
     } catch (reason) {
       setError(messageOf(reason, t("error")));
@@ -319,6 +385,8 @@ export default function App() {
         return summaries.map((summary) => ({
           id: summary.id,
           title: summary.title,
+          updatedAt: [summary.updatedAt, summary.createdAt, existing.get(summary.id)?.updatedAt]
+            .find(value => value && !Number.isNaN(Date.parse(value))),
           turns: existing.get(summary.id)?.turns ?? [],
         }));
       });
@@ -342,8 +410,13 @@ export default function App() {
 
   useEffect(() => {
     if (!activeWorkspaceId) return;
+    draftEpoch.current++;
+    resetChatDraft();
     setActiveChatId(null);
     setSelectedDocument(null);
+  }, [activeWorkspaceId]);
+
+  useEffect(() => {
     void refreshDocuments();
   }, [activeWorkspaceId, refreshDocuments]);
 
@@ -365,15 +438,18 @@ export default function App() {
   }, [dark]);
 
   useEffect(() => {
-    setActiveModel(settings.model);
+    setActiveModel(settings.model);setNativeMetrics(null);
     setRemoteConfirmed(false);
-  }, [settings.model, settings.provider, settings.endpoint, settings.offlineMode]);
+  }, [settings.model, settings.provider, settings.endpoint, settings.offlineMode,settings.nativeModelPath,settings.nativeBackend]);
 
   useEffect(() => {
     if (!activeChatId || page !== "chat") return;
     setSelectedSourceId(null);
-    setShowSources(true);
   }, [activeChatId, page]);
+
+  useEffect(() => {
+    setShowSources(Boolean(activeChatId && lastTurn?.citations.length));
+  }, [activeChatId, lastTurn?.citations.length]);
 
   useEffect(() => {
     if (!selectedDocument || !activeWorkspaceId) {
@@ -447,7 +523,8 @@ export default function App() {
   }, [question]);
 
   const updateSettings = (next: AppSettings) => {
-    setSettings(next);
+    setProviderStatus(null);
+    setDraft(next);
     setSaveError(null);
   };
 
@@ -458,10 +535,12 @@ export default function App() {
       const response = await bridge.saveSettings(next, apiKey);
       setSettingsResponse(response);
       setSettings(settingsFromResponse(response));
+      setDraft(undefined);
+      setProviderStatus(null);
     } catch (reason) {
       const message = isBrowserPreview
         ? t("previewUnavailable")
-        : messageOf(reason, t("error"));
+        : desktopError(reason,next.locale);
       setSaveError(message);
       throw new Error(message);
     } finally {
@@ -488,6 +567,7 @@ export default function App() {
     bridge.releaseEmbeddingRuntime();
 
   const checkProvider = async (confirmRemote: boolean) => {
+    setProviderStatus(null);
     setProviderStatus(await bridge.checkProvider(confirmRemote));
   };
 
@@ -538,7 +618,7 @@ export default function App() {
     if (!activeWorkspaceId) return;
     try {
       const path = await bridge.chooseExportPath(
-        "rust-rag-workspace.zip",
+        "SynaptiQ-workspace.zip",
         "zip",
       );
       if (path) await bridge.backupWorkspace(activeWorkspaceId, path);
@@ -615,7 +695,7 @@ export default function App() {
     try {
       await bridge.deleteConversation(activeWorkspaceId, conversationId);
       setChats((current) => current.filter((chat) => chat.id !== conversationId));
-      if (activeChatId === conversationId) setActiveChatId(null);
+      if (activeChatId === conversationId) startNewChat();
     } catch (reason) {
       setError(messageOf(reason, t("conversationActionFailed")));
     }
@@ -625,10 +705,17 @@ export default function App() {
     if (!activeWorkspaceId) return;
     const workspaceId = activeWorkspaceId;
     const requestId = ++conversationLoadId.current;
+    if (conversationId !== activeChatId) {
+      draftEpoch.current++;
+      resetChatDraft();
+    }
     setActiveChatId(conversationId);
     setPage("chat");
     const currentChat = chats.find((chat) => chat.id === conversationId);
-    if (currentChat?.turns.length) return;
+    if (currentChat?.turns.length) {
+      setShowSources(Boolean(currentChat.turns.at(-1)?.citations.length));
+      return;
+    }
     try {
       const messages = await bridge.getConversationMessages(
         workspaceId,
@@ -640,6 +727,7 @@ export default function App() {
       ) {
         return;
       }
+      setShowSources(Boolean(turnsFromMessages(messages).at(-1)?.citations.length));
       setChats((current) =>
         current.map((chat) =>
           chat.id === conversationId
@@ -812,7 +900,7 @@ export default function App() {
     }
   }
 
-  async function openOriginalDocument(document: IndexedDocument) {
+  async function openOriginalDocument(document: Pick<IndexedDocument,"documentId">) {
     if (!activeWorkspaceId) return;
     try {
       await bridge.openOriginalDocument(activeWorkspaceId, document.documentId);
@@ -821,7 +909,18 @@ export default function App() {
     }
   }
 
+  function resetChatDraft() {
+    setPendingFiles([]);
+    setModeOverride(undefined);
+    setScopeOverride(undefined);
+    setSourceTurnId(null);
+    followScroll.current = true;
+    setRemoteConfirmed(false);
+  }
+
   function startNewChat() {
+    draftEpoch.current++;
+    resetChatDraft();
     setPage("chat");
     setActiveChatId(null);
     setSelectedSourceId(null);
@@ -855,95 +954,120 @@ export default function App() {
     editMessageId?: string,
   ) {
     const value = questionValue.trim();
-    if (!value || isGenerating || !activeWorkspaceId) return;
-    let priorChat = activeChat;
-    if (!priorChat) {
-      try {
-        const created = await bridge.createConversation(activeWorkspaceId);
-        priorChat = { id: created.id, title: created.title, turns: [] };
-        setChats((current) => [priorChat!, ...current]);
-      } catch (reason) {
-        setError(messageOf(reason, t("conversationActionFailed")));
-        return;
-      }
-    }
-    const chatId = priorChat.id;
-    const editIndex = editMessageId
-      ? priorChat.turns.findIndex((turn) => turn.userMessageId === editMessageId)
-      : -1;
-    const priorTurns = editIndex >= 0
-      ? priorChat.turns.slice(0, editIndex)
-      : replaceLast
-        ? priorChat.turns.slice(0, -1)
-        : [...priorChat.turns];
-    const userMessageId = editMessageId ?? crypto.randomUUID();
-    const turnId = crypto.randomUUID();
-    const generationId = crypto.randomUUID();
-    const turn: ConversationTurn = {
-      id: turnId,
-      userMessageId,
-      question: value,
-      answer: "",
-      citations: [],
-      insufficientEvidence: false,
-      streaming: true,
-      status: "streaming",
-      error: null,
-      generationId,
-    };
-    const nextTurns = [...priorTurns, turn];
-    setChats((current) => {
-      const exists = current.some((chat) => chat.id === chatId);
-      if (!exists) {
-        return [
-          {
-            id: chatId,
-            title: priorChat!.title === "New conversation"
-              ? value.slice(0, 48)
-              : priorChat!.title,
-            turns: nextTurns,
-          },
-          ...current,
-        ];
-      }
-      return current.map((chat) =>
-        chat.id === chatId ? { ...chat, turns: nextTurns } : chat,
-      );
-    });
-    setActiveChatId(chatId);
-    setPage("chat");
-    setQuestion("");
-    setError(null);
-
+    if (!value || sending.current || isGenerating || importBusy.current || !activeWorkspaceId) return;
+    sending.current=true;
     try {
-      await bridge.startChat(
-        {
-          generationId,
-          workspaceId: activeWorkspaceId,
-          conversationId: chatId,
-          userMessageId,
-          assistantMessageId: turnId,
-          editMessageId: editMessageId ?? null,
-          question: value,
-          confirmRemote: !isRemoteSettings(settings) || remoteConfirmed,
-          model: activeModel,
-          provider: settings.provider,
-        },
-        (event) => handleChatEvent(event, chatId, turnId),
-      );
-    } catch (reason) {
-      const message = messageOf(reason, t("error"));
-      updateTurn(chatId, turnId, (current) => ({
-        ...current,
-        streaming: false,
-        error: message,
-      }));
-      setError(message);
-    }
+      const epoch = draftEpoch.current;
+      let priorChat = activeChat;
+      if (!priorChat) {
+        try {
+          const created = await bridge.createConversation(activeWorkspaceId);
+          priorChat = { id: created.id, title: created.title, turns: [] };
+          setChats((current) => [priorChat!, ...current]);
+        } catch (reason) {
+          setError(messageOf(reason, t("conversationActionFailed")));
+          return;
+        }
+      }
+      if (epoch !== draftEpoch.current || activeWorkspaceRef.current !== activeWorkspaceId) return;
+      const chatId = priorChat.id;
+      const editIndex = editMessageId
+        ? priorChat.turns.findIndex((turn) => turn.userMessageId === editMessageId)
+        : -1;
+      const priorTurns = editIndex >= 0
+        ? priorChat.turns.slice(0, editIndex)
+        : replaceLast
+          ? priorChat.turns.slice(0, -1)
+          : [...priorChat.turns];
+      const attachments = editIndex >= 0 ? priorChat.turns[editIndex].attachments ?? [] : pendingFiles;
+      const previous=priorTurns.at(-1)?.chat;
+      const edited=editIndex>=0?priorChat.turns[editIndex].chat:null;
+      const sendMode=edited?.mode??mode;
+      const sendScope=edited?.scope??scope;
+      followScroll.current=true;
+      setSourceTurnId(null);
+      setSelectedSourceId(null);
+      const userMessageId = editMessageId ?? crypto.randomUUID();
+      const turnId = crypto.randomUUID();
+      const generationId = crypto.randomUUID();
+      const turn: ConversationTurn = {
+        id: turnId,
+        userMessageId,
+        attachments,
+        chat: { mode: sendMode, scope: sendScope, documents: false },
+        modelName: settings.provider === "native" ? settings.nativeModelPath?.split(/[\\/]/).at(-1) : activeModel,
+        question: value,
+        answer: "",
+        citations: [],
+        insufficientEvidence: false,
+        streaming: true,
+        status: "streaming",
+        error: null,
+        generationId,
+      };
+      const nextTurns = [...priorTurns, turn];
+      setChats((current) => {
+        const exists = current.some((chat) => chat.id === chatId);
+        if (!exists) {
+          return [
+            {
+              id: chatId,
+              title: priorChat!.title === "New conversation"
+                ? value.slice(0, 48)
+                : priorChat!.title,
+              turns: nextTurns,
+            },
+            ...current,
+          ];
+        }
+        return current.map((chat) =>
+          chat.id === chatId ? { ...chat, turns: nextTurns } : chat,
+        );
+      });
+      setActiveChatId(chatId);
+      setPage("chat");
+      setQuestion("");
+      setError(null);
+
+      try {
+        const started = performance.now();
+        const chat = await bridge.startChat(
+          {
+            generationId,
+            workspaceId: activeWorkspaceId,
+            conversationId: chatId,
+            userMessageId,
+            assistantMessageId: turnId,
+            editMessageId: editMessageId ?? null,
+            mode:sendMode,scopeIds:sendScope.map(f=>f.documentId),previousDocument:previous?.documents??false,
+            documentIds: attachments.map((file) => file.documentId),
+            question: value,
+            confirmRemote: remoteConfirmed,
+            model: activeModel,
+            provider: settings.provider,
+          },
+          (event) => handleChatEvent(event, chatId, turnId, started),
+        );
+        updateTurn(chatId, turnId, current=>({...current,chat}));
+        if(epoch===draftEpoch.current){
+          if (editIndex<0) setPendingFiles([]);
+          setModeOverride(undefined);setScopeOverride(undefined);
+        }
+      } catch (reason) {
+        const message = desktopError(reason,settings.locale);
+        // start_chat rejected the request before persisting it. Keep the
+        // previous transcript intact, including later turns after a rejected edit.
+        setChats(current=>current.map(item=>item.id===chatId?{...item,turns:priorChat.turns}:item));
+        if(epoch===draftEpoch.current) setQuestion(value);
+        setRemoteConfirmed(false);
+        setError(message);
+      }
+    } finally {sending.current=false;}
   }
 
-  function handleChatEvent(event: ChatEvent, chatId: string, turnId: string) {
+  function handleChatEvent(event: ChatEvent, chatId: string, turnId: string, started: number) {
     switch (event.kind) {
+      case "searchingDocuments":
       case "nativeLoading":
       case "nativePreparing":
       case "nativeEvaluating":
@@ -959,10 +1083,13 @@ export default function App() {
           answer: turn.answer + event.text,
         }));
         break;
-      case "completed":
+      case "completed": {
+        const responseMs = Math.round(performance.now() - started);
+        if (event.answer.citations.length && (!activeChatRef.current || activeChatRef.current === chatId)) setShowSources(true);
         updateTurn(chatId, turnId, (turn) => ({
           ...turn,
-          answer: event.answer.answer || turn.answer || t("emptyAnswer"),
+          answer: event.answer.answer || turn.answer || (event.answer.insufficientEvidence?"":t("emptyAnswer")),
+          responseMs,
           citations: event.answer.citations,
           insufficientEvidence: event.answer.insufficientEvidence,
           streaming: false,
@@ -971,6 +1098,7 @@ export default function App() {
         setRemoteConfirmed(false);
         void refreshConversations();
         break;
+      }
       case "stopped":
         updateTurn(chatId, turnId, (turn) => ({
           ...turn,
@@ -987,7 +1115,7 @@ export default function App() {
           status: "error",
           error: event.error,
         }));
-        setError(event.error);
+        setError(desktopError(event.error,settings.locale));
         setRemoteConfirmed(false);
         void refreshConversations();
         break;
@@ -1036,8 +1164,9 @@ export default function App() {
   };
 
   const sourceCitations = useMemo(
-    () => activeChat?.turns.at(-1)?.citations ?? [],
-    [activeChat],
+    () => (activeChat?.turns.find((turn) => turn.id === sourceTurnId)
+      ?? activeChat?.turns.at(-1))?.citations ?? [],
+    [activeChat, sourceTurnId],
   );
   const selectedPreviewFilename =
     page === "documents" ? selectedDocument?.filename ?? null : null;
@@ -1045,7 +1174,7 @@ export default function App() {
   if (loading) {
     return (
       <main className="loading-screen" aria-live="polite">
-        <div className="brand-mark"><ShieldCheck size={19} /></div>
+        <div className="brand-mark"><img src={symbol} alt="SynaptiQ" /></div>
         <span>{t("loading")}</span>
       </main>
     );
@@ -1088,16 +1217,22 @@ export default function App() {
             >
               <Menu size={18} />
             </button>
-            <div className="topbar-title">
+            {page === "chat" ? <ChatModelPicker settings={settings} activeModel={activeModel}
+              providerModels={availableProviderModels} nativeModels={nativeModels.library?.models ?? []}
+              metrics={nativeMetrics} disabled={isGenerating || saving}
+              onNative={path => { void saveSettings({ ...settings, provider: "native", nativeModelPath: path }).catch(reason => setError(messageOf(reason, t("error")))); }}
+              onProviderModel={setActiveModel} onManage={() => setPage("models")} /> : <div className="topbar-title">
               <strong>{pageTitle(page, settings.locale)}</strong>
               <span>
                 {settings.offlineMode ? t("offline") : t("online")}
               </span>
-            </div>
+            </div>}
           </div>
           <div className="topbar-actions">
             {workspaces.length > 0 && (
-              <>
+              <details className="workspace-menu">
+                <summary title={t("workspace")} aria-label={t("workspace")}><FolderPlus size={17} /></summary>
+                <div className="workspace-menu-content">
                 <label className="workspace-picker">
                   <span className="sr-only">{t("workspace")}</span>
                   <select
@@ -1161,7 +1296,8 @@ export default function App() {
                 >
                   <RotateCcw size={15} />
                 </button>
-              </>
+                </div>
+              </details>
             )}
             {isBrowserPreview && (
               <span className="preview-badge">{t("previewBadge")}</span>
@@ -1224,13 +1360,24 @@ export default function App() {
           {page === "chat" && (
             <section className="chat-page" aria-label={t("chats")}>
               {activeChat ? (
-                <div className="conversation-scroll" aria-live="polite">
+                <div className="conversation-scroll" aria-live="polite" ref={scrollRef} onScroll={e=>{
+                  const n=e.currentTarget;followScroll.current=n.scrollHeight-n.clientHeight-n.scrollTop<72;
+                }}>
                   <div className="conversation-content">
                     {activeChat.turns.map((turn, index) => (
                       <article className="message-pair" key={turn.id}>
                         <div className="user-message">
                           <span className="user-avatar">A</span>
-                          <p>{turn.question}</p>
+                          <div>
+                            {turn.attachments?.map((file) => (
+                              <button type="button" className="chat-file text-icon-button" key={file.documentId}
+                                onClick={()=>void openOriginalDocument(file)}>
+                                <Paperclip size={14} aria-hidden="true" /> <span>{file.filename}</span>
+                                <small>{fileDetails(file)}</small>
+                              </button>
+                            ))}
+                            <p>{turn.question}</p>
+                          </div>
                           {!turn.streaming && (
                             <button
                               type="button"
@@ -1249,8 +1396,10 @@ export default function App() {
                           </span>
                           <div className="assistant-message-content">
                             {turn.answer ? (
-                              <MarkdownAnswer
+                              <MarkdownAnswer locale={settings.locale}
                                 onCitationClick={(sourceId) => {
+                                  if (!turn.citations.some((c) => !c.contextOnly && c.sourceId === sourceId)) return;
+                                  setSourceTurnId(turn.id);
                                   setSelectedSourceId(sourceId);
                                   setShowSources(true);
                                 }}
@@ -1265,6 +1414,30 @@ export default function App() {
                                 <span>{t(turn.nativeStage ?? "thinking")}</span>
                               </div>
                             ) : null}
+                            {turn.status === "complete" && !turn.streaming && (
+                              <small className="message-status">
+                                {t("complete")}
+                                {turn.modelName && " · " + turn.modelName}
+                                {turn.responseMs !== undefined && " · " + t("elapsedResponse") + " " + turn.responseMs + " ms"}
+                              </small>
+                            )}
+                            {turn.metrics && <details className="chat-metrics">
+                              <summary>{turn.metrics.cpuBackend.toUpperCase()} · {turn.metrics.tokensPerSecond?.toFixed(2) ?? "—"} token/s</summary>
+                              <InferenceReport metrics={turn.metrics} locale={settings.locale}/>
+                            </details>}
+                            <OutputLimitNotice
+                              stopReason={turn.answer.includes(t("outputLimitNotice")) ? undefined : turn.metrics?.stopReason}
+                              locale={settings.locale}
+                            />
+                            {turn.citations.length > 0 && (
+                              <button type="button" className="text-icon-button" onClick={() => {
+                                setSourceTurnId(turn.id);
+                                setSelectedSourceId(null);
+                                setShowSources(true);
+                              }}>
+                                {turn.citations.length} {t(turn.citations[0].contextOnly ? "contextCount" : "sourcesCount")}
+                              </button>
+                            )}
                             {turn.insufficientEvidence && (
                               <p className="evidence-notice">
                                 {t("insufficientEvidence")}
@@ -1272,7 +1445,7 @@ export default function App() {
                             )}
                             {turn.error && (
                               <p className="inline-error" role="alert">
-                                {turn.error}
+                                {desktopError(turn.error,settings.locale)}
                               </p>
                             )}
                             {!turn.streaming &&
@@ -1320,19 +1493,23 @@ export default function App() {
               ) : (
                 <div className="welcome-screen">
                   <div className="welcome-orb">
-                    <ShieldCheck size={28} aria-hidden="true" />
+                    <img src={symbol} alt="" />
                   </div>
-                  <p className="eyebrow">{t("welcomeTagline")}</p>
                   <h1>{t("welcomeTitle")}</h1>
                   <p className="welcome-copy">{t("welcomeBody")}</p>
+                  <div className="welcome-actions">
                   <button
                     type="button"
                     className="secondary-button"
                     onClick={() => setPage("documents")}
                   >
-                    <FilePlus2 size={16} aria-hidden="true" />
-                    {t("welcomeAction")}
+                    <FilePlus2 size={21} aria-hidden="true" />
+                    <span><strong>{t("welcomeAction")}</strong><small>{t("quickDocumentDescription")}</small></span>
                   </button>
+                  <button type="button" className="secondary-button" onClick={() => setQuestion(t("quickCodePrompt"))}><Code2 size={21} /><span><strong>{t("quickCode")}</strong><small>{t("quickCodeDescription")}</small></span></button>
+                  <button type="button" className="secondary-button" onClick={() => setQuestion(t("quickLearnPrompt"))}><BookOpen size={21} /><span><strong>{t("quickLearn")}</strong><small>{t("quickLearnDescription")}</small></span></button>
+                  <button type="button" className="secondary-button" onClick={() => setQuestion(t("quickDataPrompt"))}><ChartNoAxesCombined size={21} /><span><strong>{t("quickData")}</strong><small>{t("quickDataDescription")}</small></span></button>
+                  </div>
                   {chats.length === 0 && (
                     <p className="welcome-hint">{t("noConversation")}</p>
                   )}
@@ -1353,47 +1530,61 @@ export default function App() {
                     <span>{t("confirmRemote")}</span>
                   </label>
                 )}
+                {settings.provider === "native" &&
+                  /^qwen3[-_]0[.-]6b(?:[-_].*)?\.gguf$/i.test(
+                    settings.nativeModelPath?.split(/[\\/]/).at(-1) ?? "",
+                  ) && <small role="note">{t("smallModelWarning")}</small>}
                 <form className="composer" onSubmit={submitQuestion}>
-                  <div className="composer-toolbar">
-                    <label className="model-select-label">
-                      <span className="model-dot" aria-hidden="true" />
-                      <span className="sr-only">{t("model")}</span>
-                      <input
-                        list="provider-models"
-                        value={settings.provider === "native"
-                          ? (settings.nativeModelPath?.split(/[\\/]/).at(-1) ?? "")
-                          : activeModel}
-                        onChange={(event) => setActiveModel(event.target.value)}
-                        aria-label={t("model")}
-                        maxLength={256}
-                        disabled={isGenerating || settings.provider === "native"}
-                      />
-                      <datalist id="provider-models">
-                        {[settings.model, ...availableProviderModels]
-                          .filter((model, index, all) => all.indexOf(model) === index)
-                          .map((model) => (
-                            <option key={model} value={model} />
-                          ))}
-                      </datalist>
-                    </label>
-                    <span className="provider-caption">
-                      {providerLabel(settings.locale, settings.provider)}
-                    </span>
+                  <div className="chat-scope">
+                    <select aria-label={t("modeLabel")} value={mode} disabled={isGenerating || importing}
+                      onChange={e=>setModeOverride(e.target.value as ChatMode)}>
+                      <option value="automatic">{t("modeAuto")}</option>
+                      <option value="general" disabled={pendingFiles.length>0}>{t("modeGeneral")}</option>
+                      <option value="document">{t("modeDocument")}</option>
+                      <option value="fullContext">{t("modeFullContext")}</option>
+                    </select>
+                    {settings.provider === "native" && <label className="thinking-toggle"><input type="checkbox" checked={settings.nativeThinking} disabled={isGenerating || saving} onChange={event => { void saveSettings({ ...settings, nativeThinking: event.target.checked }).catch(reason => setError(messageOf(reason, t("error")))); }} />{t("nativeThinking")}</label>}
+                    {mode!=="general" && !pendingFiles.length && documents.length>0 && <select aria-label={t("addScope")} value="" disabled={isGenerating || importing || scope.length >= 32}
+                      onChange={e=>{
+                        const doc=documents.find(d=>d.documentId===e.target.value);
+                        if(doc){ setScopeOverride([...scope,doc]);setModeOverride("document");}
+                      }}>
+                      <option value="">{t("addScope")}</option>
+                      {documents.filter(d=>!scope.some(f=>f.documentId===d.documentId)).map(d=>
+                        <option key={d.documentId} value={d.documentId}>{d.filename}</option>)}
+                    </select>}
+                    {mode!=="general" && !pendingFiles.length && scope.length>0 && <small>{t("activeScope")}</small>}
+                    {mode!=="general" && !pendingFiles.length && scope.map(file=>
+                      <button type="button" className="text-icon-button chat-file" key={file.documentId} disabled={isGenerating}
+                        aria-label={t("detachFile")+" "+file.filename}
+                        onClick={()=>setScopeOverride(scope.filter(f=>f.documentId!==file.documentId))}>
+                        {file.filename}<X size={14}/></button>)}
                   </div>
+                  {importing && <small role="status">{t("indexingProgress")} {indexProgress?.filename} {indexProgress && (indexProgress.completed+"/"+indexProgress.total)}</small>}
+                  {importing && indexProgress && indexProgress.total>1 &&
+                    <button type="button" className="text-icon-button" onClick={()=>{cancelQueue.current=true;setIndexProgress({...indexProgress,total:indexProgress.completed+1});}}>{t("cancelRemaining")}</button>}
+                  <div className="attachment-list">{pendingFiles.map((file) => (
+                    <button type="button" className="chat-file text-icon-button" key={file.documentId}
+                      aria-label={t("detachFile") + " " + file.filename}
+                      onClick={() => setPendingFiles((files) => files.filter((f) => f.documentId !== file.documentId))}>
+                      <Paperclip size={14} aria-hidden="true" /> {file.filename} <small>{fileDetails(file)} · {t("indexed")}</small> <X size={14} aria-hidden="true" />
+                    </button>
+                  ))}</div>
                   <textarea
                     ref={textareaRef}
                     rows={1}
                     value={question}
                     onChange={(event) => setQuestion(event.target.value)}
                     onKeyDown={onQuestionKeyDown}
-                    placeholder={t("askPlaceholder")}
-                    aria-label={t("askPlaceholder")}
+                    placeholder={t(placeholder)}
+                    aria-label={t(placeholder)}
                     maxLength={10_000}
                     disabled={isGenerating}
                   />
                   <div className="composer-footer">
                     <button
                       type="button"
+                      disabled={importing || isGenerating}
                       className="icon-button attach-button"
                       onClick={() => void chooseFiles()}
                       aria-label={t("attach")}
@@ -1415,7 +1606,7 @@ export default function App() {
                       <button
                         type="submit"
                         className="send-button"
-                        disabled={!question.trim()}
+                        disabled={importing || !question.trim()}
                         aria-label={t("send")}
                         title={t("send")}
                       >
@@ -1500,8 +1691,8 @@ export default function App() {
 
           {page === "settings" && (
             <SettingsPanel
-              nativeMetrics={nativeMetrics}
-              settings={settings}
+              nativeMetrics={draft ? null : nativeMetrics}
+              settings={draft??settings}
               settingsResponse={settingsResponse}
               models={models}
               providerStatus={providerStatus}
@@ -1549,6 +1740,16 @@ export default function App() {
 
 }
 
+export function OutputLimitNotice({ stopReason, locale }: { stopReason?: string | null; locale: AppSettings["locale"] }) {
+  return stopReason === "token_limit"
+    ? <p className="evidence-notice" role="status">{translate(locale, "outputLimitNotice")}</p>
+    : null;
+}
+
+function fileDetails(file: ChatAttachment) {
+  return [file.filename.split(".").at(-1)?.toUpperCase(),file.fileSize ? (file.fileSize/1024).toFixed(1)+" KiB":null].filter(Boolean).join(" · ");
+}
+
 function settingsFromResponse(response: SettingsResponse): AppSettings {
   return {
     locale: response.locale,
@@ -1584,6 +1785,7 @@ function turnsFromMessages(messages: ConversationMessage[]): ConversationTurn[] 
       turns.push({
         id: message.id,
         userMessageId: message.id,
+        chat:message.chat, attachments: message.attachments,
         question: message.content,
         answer: "",
         citations: [],
@@ -1633,20 +1835,6 @@ function messageOf(reason: unknown, fallback: string): string {
     return reason.message;
   }
   return fallback;
-}
-
-function endpointIsRemote(endpoint: string): boolean {
-  try {
-    const hostname = new URL(endpoint).hostname;
-    return !["localhost", "127.0.0.1", "::1", "[::1]"].includes(hostname);
-  } catch {
-    return true;
-  }
-}
-
-function isRemoteSettings(settings: AppSettings): boolean {
-  return settings.provider !== "native" &&
-    (settings.provider !== "ollama" || endpointIsRemote(settings.endpoint));
 }
 
 function pageTitle(page: Page, locale: AppSettings["locale"]): string {
